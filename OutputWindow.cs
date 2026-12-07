@@ -1,0 +1,164 @@
+using System.Diagnostics;
+using System.Windows.Forms;
+using static UpscalerHost.NativeMethods;
+
+namespace UpscalerHost;
+
+/// <summary>
+/// Janela de saída em tela cheia (1080p). Não rouba o foco (o teclado continua indo para o app),
+/// é excluída da captura e repassa o mouse ao app com as coordenadas convertidas.
+/// </summary>
+internal sealed class OutputWindow : Form
+{
+    private readonly Options _opt;
+    private readonly TargetApp _app;
+    private readonly CorePlan _plan;
+    private Renderer? _renderer;
+    private Thread? _loop;
+    private volatile bool _running;
+    private int _appOriginX, _appOriginY;
+    private const int HotkeyId = 1;
+
+    public OutputWindow(Options opt, TargetApp app, CorePlan plan)
+    {
+        _opt = opt; _app = app; _plan = plan;
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        ShowInTaskbar = false;
+        BackColor = System.Drawing.Color.Black;
+        var screen = Screen.PrimaryScreen!.Bounds;
+        Bounds = new System.Drawing.Rectangle(screen.Left, screen.Top, opt.DstW, opt.DstH);
+        SetStyle(ControlStyles.Opaque | ControlStyles.AllPaintingInWmPaint, true);
+    }
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var cp = base.CreateParams;
+            cp.ExStyle |= WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            return cp;
+        }
+    }
+
+    protected override bool ShowWithoutActivation => true;
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+
+        // Fora da captura: a duplicação vê o app e não esta janela
+        if (!SetWindowDisplayAffinity(Handle, WDA_EXCLUDEFROMCAPTURE))
+            throw new InvalidOperationException("Esta função exige Windows 10 versão 2004 ou mais nova.");
+
+        RegisterHotKey(Handle, HotkeyId, MOD_CONTROL | MOD_ALT, (uint)Keys.Q);
+
+        // Coloca o app em 720p no canto da tela (atrás da janela do host)
+        var scr = Screen.PrimaryScreen!.Bounds;
+        var (cw, ch) = _app.Layout(scr.Left, scr.Top, _opt.SrcW, _opt.SrcH);
+        if (cw != _opt.SrcW || ch != _opt.SrcH)
+            Console.Error.WriteLine($"Aviso: o app aceitou {cw}x{ch} em vez de {_opt.SrcW}x{_opt.SrcH}. " +
+                                    "Apps com janela de tamanho fixo ficam com borda/corte.");
+        var origin = new POINT { X = 0, Y = 0 };
+        ClientToScreen(_app.Hwnd, ref origin);
+        _appOriginX = origin.X; _appOriginY = origin.Y;
+
+        _renderer = new Renderer(_opt) { CaptureX = _appOriginX, CaptureY = _appOriginY };
+        _renderer.Initialize(Handle);
+
+        _running = true;
+        _loop = new Thread(RenderLoop) { IsBackground = true, Name = "render", Priority = ThreadPriority.AboveNormal };
+        _loop.Start();
+    }
+
+    private void RenderLoop()
+    {
+        var sw = Stopwatch.StartNew();
+        long lastStats = 0; int frames = 0;
+        try
+        {
+            while (_running)
+            {
+                if (_app.HasExited) { BeginInvoke(Close); return; }
+
+                if (_renderer!.RenderFrame()) frames++;
+
+                // Mantém a afinidade do app (ele pode ter criado filhos) e acompanha a janela
+                long t = sw.ElapsedMilliseconds;
+                if (t - lastStats >= 1000)
+                {
+                    CoreAffinity.ApplyToApp(_app.Process, _plan);
+                    _app.RefreshWindow();
+                    Console.Title = $"UpscalerHost | {frames} fps | {_renderer.Stats}";
+                    frames = 0; lastStats = t;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("Erro no loop de renderização: " + ex);
+            try { BeginInvoke(Close); } catch { }
+        }
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        switch (m.Msg)
+        {
+            case WM_HOTKEY when m.WParam.ToInt32() == HotkeyId:
+                Close();
+                return;
+            case WM_MOUSEACTIVATE:
+                m.Result = (IntPtr)MA_NOACTIVATE;
+                return;
+            case 0x0200: // WM_MOUSEMOVE
+            case 0x0201: case 0x0202: case 0x0203: // botão esquerdo
+            case 0x0204: case 0x0205: case 0x0206: // botão direito
+            case 0x0207: case 0x0208: case 0x0209: // botão do meio
+                ForwardMouse(m.Msg, m.WParam, m.LParam, wheel: false);
+                return;
+            case 0x020A: // WM_MOUSEWHEEL (lParam em coordenadas de tela)
+                ForwardMouse(m.Msg, m.WParam, m.LParam, wheel: true);
+                return;
+        }
+        base.WndProc(ref m);
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool PostMessageW(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    private void ForwardMouse(int msg, IntPtr wParam, IntPtr lParam, bool wheel)
+    {
+        if (_app.Hwnd == IntPtr.Zero) return;
+
+        int x, y;
+        if (wheel)
+        {
+            x = (short)(lParam.ToInt64() & 0xFFFF) - Left;
+            y = (short)((lParam.ToInt64() >> 16) & 0xFFFF) - Top;
+        }
+        else
+        {
+            x = (short)(lParam.ToInt64() & 0xFFFF);
+            y = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
+        }
+
+        int ax = Math.Clamp(x * _opt.SrcW / Math.Max(1, ClientSize.Width), 0, _opt.SrcW - 1);
+        int ay = Math.Clamp(y * _opt.SrcH / Math.Max(1, ClientSize.Height), 0, _opt.SrcH - 1);
+
+        IntPtr lp = wheel
+            ? (IntPtr)(((_appOriginY + ay) << 16) | ((_appOriginX + ax) & 0xFFFF))
+            : (IntPtr)((ay << 16) | (ax & 0xFFFF));
+        PostMessageW(_app.Hwnd, msg, wParam, lp);
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        _running = false;
+        _loop?.Join(500);
+        UnregisterHotKey(Handle, HotkeyId);
+        _renderer?.Dispose();
+        base.OnFormClosing(e);
+    }
+}

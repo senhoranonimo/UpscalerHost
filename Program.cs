@@ -1,0 +1,53 @@
+using System.Windows.Forms;
+
+namespace UpscalerHost;
+
+internal static class Program
+{
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
+        {
+            Console.Error.WriteLine("Requer Windows 10 versão 2004 (build 19041) ou mais nova.");
+            return 1;
+        }
+
+        Options opt;
+        try
+        {
+            if (args.Length == 0) { Console.WriteLine(Options.Usage); return 0; }
+            opt = Options.Parse(args);
+        }
+        catch (ArgumentException ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+            Console.Error.WriteLine(Options.Usage);
+            return 2;
+        }
+
+        // 1) Reserva um núcleo físico inteiro para o host; o app fica com os outros.
+        CorePlan plan = CoreAffinity.Plan(opt.Core);
+        Console.WriteLine(plan.Description);
+        CoreAffinity.PinSelf(plan);
+
+        // 2) Sobe o app como subprocesso e espera a janela dele.
+        using var app = TargetApp.Launch(opt, plan);
+        try
+        {
+            app.WaitForWindow(TimeSpan.FromSeconds(30));
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+            return 3;
+        }
+
+        // 3) Janela de saída em 1080p; o app é forçado a 720p por trás dela.
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        Console.WriteLine($"Rodando {opt.SrcW}x{opt.SrcH} → {opt.DstW}x{opt.DstH}. Ctrl+Alt+Q para sair.");
+        Application.Run(new OutputWindow(opt, app, plan));
+        return 0;
+    }
+}
