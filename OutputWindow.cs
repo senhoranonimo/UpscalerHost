@@ -5,7 +5,7 @@ using static UpscalerHost.NativeMethods;
 namespace UpscalerHost;
 
 /// <summary>
-/// Janela de saída em tela cheia (1080p). Não rouba o foco (o teclado continua indo para o app),
+/// Janela de saída (padrão 1366x768), no canto da tela, por cima do app. Não rouba o foco (o teclado continua indo para o app),
 /// é excluída da captura e repassa o mouse ao app com as coordenadas convertidas.
 /// </summary>
 internal sealed class OutputWindow : Form
@@ -19,9 +19,11 @@ internal sealed class OutputWindow : Form
     private int _appOriginX, _appOriginY;
     private const int HotkeyId = 1;
 
-    public OutputWindow(Options opt, TargetApp app, CorePlan plan)
+    private readonly HookStats _stats;
+
+    public OutputWindow(Options opt, TargetApp app, CorePlan plan, HookStats stats)
     {
-        _opt = opt; _app = app; _plan = plan;
+        _opt = opt; _app = app; _plan = plan; _stats = stats;
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
         TopMost = true;
@@ -76,11 +78,22 @@ internal sealed class OutputWindow : Form
     {
         var sw = Stopwatch.StartNew();
         long lastStats = 0; int frames = 0;
+        double minInterval = _opt.FpsLimit > 0 ? 1000.0 / _opt.FpsLimit : 0;  // limita também a saída
+        double nextFrameAt = 0;
         try
         {
             while (_running)
             {
                 if (_app.HasExited) { BeginInvoke(Close); return; }
+
+                if (minInterval > 0)
+                {
+                    double wait = nextFrameAt - sw.Elapsed.TotalMilliseconds;
+                    if (wait > 1) Thread.Sleep((int)(wait - 1));
+                    while (sw.Elapsed.TotalMilliseconds < nextFrameAt) Thread.SpinWait(50);
+                    double now = sw.Elapsed.TotalMilliseconds;
+                    nextFrameAt = Math.Max(nextFrameAt + minInterval, now);  // sem rajada após atraso
+                }
 
                 if (_renderer!.RenderFrame()) frames++;
 
@@ -90,7 +103,12 @@ internal sealed class OutputWindow : Form
                 {
                     CoreAffinity.ApplyToApp(_app.Process, _plan);
                     _app.RefreshWindow();
-                    Console.Title = $"UpscalerHost | {frames} fps | {_renderer.Stats}";
+                    _stats.Poll();
+                    string hook = !_opt.WantsHook ? ""
+                        : _stats.HookFailed ? " | hook: FALHOU"
+                        : !_stats.Connected ? " | hook: aguardando"
+                        : $" | app: {_stats.RealFps:0} reais + {_stats.SkippedFps:0} pulados /s, forçados {_stats.Forced}";
+                    Console.Title = $"UpscalerHost | saída {frames} fps | {_renderer.Stats}{hook}";
                     frames = 0; lastStats = t;
                 }
             }

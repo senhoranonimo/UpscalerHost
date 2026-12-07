@@ -1,0 +1,75 @@
+// Lógica pura de ritmo de quadros (sem Windows): limitador de FPS, frameskip e framelock.
+// O tempo é sempre passado de fora (ticks), então dá para testar em qualquer sistema.
+#pragma once
+#include <cstdint>
+
+enum class Decision { Present, Skip, ForcedPresent };
+
+struct Pacer {
+    // Configuração
+    double  limitFps = 0;   // 0 = sem limite (limita a taxa em que o app chama Present)
+    int     skipN    = 0;   // quadros pulados entre dois desenhados (0 = não pula)
+    double  minFps   = 0;   // framelock: mínimo de quadros REAIS por segundo (0 = desligado)
+    int64_t freq     = 1;   // ticks por segundo
+
+    // Estado
+    int64_t  nextDeadline = 0;
+    int64_t  lastReal     = 0;
+    int      sinceReal    = 0;
+    int64_t  lastCall     = 0;
+    double   dtEma        = 0;   // intervalo médio entre chamadas de Present (ticks)
+
+    // Contadores
+    uint64_t presented = 0, skipped = 0, forced = 0;
+
+    void Configure(double limit, int skip, double lock, int64_t ticksPerSec) {
+        limitFps = limit < 0 ? 0 : limit;
+        skipN    = skip < 0 ? 0 : skip;
+        minFps   = lock < 0 ? 0 : lock;
+        freq     = ticksPerSec > 0 ? ticksPerSec : 1;
+        // Framelock acima do limite seria impossível: o limite vence.
+        if (limitFps > 0 && minFps > limitFps) minFps = limitFps;
+    }
+
+    // Quantos ticks o chamador deve esperar antes de seguir. 0 = pode seguir já.
+    int64_t WaitTicks(int64_t now) {
+        if (limitFps <= 0) return 0;
+        if (nextDeadline == 0) nextDeadline = now;
+        int64_t w = nextDeadline - now;
+        return w > 0 ? w : 0;
+    }
+
+    // Chamar depois da espera, com o tempo atual: agenda o próximo prazo.
+    void Advance(int64_t now) {
+        if (limitFps <= 0) return;
+        int64_t interval = (int64_t)((double)freq / limitFps);
+        if (interval < 1) interval = 1;
+        nextDeadline += interval;
+        // Se atrasou mais que um intervalo, ressincroniza (não acumula "dívida" de quadros).
+        if (now > nextDeadline + interval) nextDeadline = now + interval;
+    }
+
+    Decision Decide(int64_t now) {
+        if (lastCall != 0) {
+            double dt = (double)(now - lastCall);
+            dtEma = dtEma == 0 ? dt : dtEma * 0.9 + dt * 0.1;
+        }
+        lastCall = now;
+
+        if (skipN == 0) { Real(now); presented++; return Decision::Present; }
+
+        if (sinceReal >= skipN) { Real(now); presented++; return Decision::Present; }
+
+        if (minFps > 0 && lastReal != 0) {
+            int64_t maxGap = (int64_t)((double)freq / minFps);
+            // Força agora se a PRÓXIMA chance de desenhar já estouraria o intervalo máximo.
+            if (now - lastReal + (int64_t)dtEma >= maxGap) { Real(now); forced++; presented++; return Decision::ForcedPresent; }
+        }
+        sinceReal++;
+        skipped++;
+        return Decision::Skip;
+    }
+
+private:
+    void Real(int64_t now) { lastReal = now; sinceReal = 0; }
+};

@@ -18,6 +18,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- DLL de hook do Present (compilada a partir de native/hook.cpp): vai para a pasta do .exe -->
+    <None Include="native\UpscalerHook.dll" CopyToOutputDirectory="PreserveNewest" Link="UpscalerHook.dll" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="Vortice.Direct3D11" Version="3.6.2" />
     <PackageReference Include="Vortice.DXGI" Version="3.6.2" />
     <PackageReference Include="Vortice.D3DCompiler" Version="3.6.2" />

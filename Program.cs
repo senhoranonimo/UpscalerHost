@@ -43,11 +43,23 @@ internal static class Program
             return 3;
         }
 
-        // 3) Janela de saída em 1080p; o app é forçado a 720p por trás dela.
+        // 3) Limitador de FPS / frameskip / framelock: injeta a DLL que intercepta o Present do app.
+        using var stats = new HookStats(app.Process.Id);
+        if (opt.WantsHook)
+        {
+            string? why = Injector.Inject(app.Process.Id);
+            if (why == null)
+                Console.WriteLine($"Hook ativo no app: limite {(opt.FpsLimit > 0 ? opt.FpsLimit + " fps" : "off")}, " +
+                                  $"frameskip {opt.FrameSkip}, framelock {(opt.FrameLock > 0 ? opt.FrameLock + " fps" : "off")}.");
+            else
+                Console.Error.WriteLine("Aviso: hook NÃO instalado — " + why);
+        }
+
+        // 4) Janela de saída; o app é forçado à resolução de origem por trás dela.
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         Console.WriteLine($"Rodando {opt.SrcW}x{opt.SrcH} → {opt.DstW}x{opt.DstH}. Ctrl+Alt+Q para sair.");
-        Application.Run(new OutputWindow(opt, app, plan));
+        Application.Run(new OutputWindow(opt, app, plan, stats));
         return 0;
     }
 }

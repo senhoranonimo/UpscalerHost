@@ -6,7 +6,7 @@ internal sealed class Options
     public List<string> AppArgs = new();
 
     public int SrcW = 1280, SrcH = 720;     // resolução em que o app renderiza
-    public int DstW = 1920, DstH = 1080;    // resolução de saída
+    public int DstW = 1366, DstH = 768;     // resolução de saída
     public bool Bicubic = true;             // filtro preferido na GPU
     public bool CpuAssist = true;           // CPU ajuda quando a GPU não dá conta
     public double GpuBudgetMs = 4.0;        // orçamento de GPU para o passe de upscale
@@ -14,19 +14,32 @@ internal sealed class Options
     public bool VSync = true;
     public bool KeepAppOnExit = false;
 
+    // Forçados no app (via DLL injetada no Present do DXGI)
+    public double FpsLimit = 0;     // 0 = sem limite
+    public int FrameSkip = 0;       // quadros pulados entre dois desenhados (0 = nenhum)
+    public double FrameLock = 0;    // mínimo de quadros reais/s que o frameskip não pode pular (0 = desligado)
+    public bool NoInject = false;   // não injeta a DLL (limitador/skip/lock ficam desativados no app)
+
     public const string Usage = @"
 Uso:
   UpscalerHost [opções] -- <app.exe> [argumentos do app]
 
 Opções:
   --src 1280x720        resolução em que o app é forçado a rodar (padrão 1280x720)
-  --dst 1920x1080       resolução de saída (padrão 1920x1080)
+  --dst 1366x768        resolução de saída (padrão 1366x768)
   --filter bicubic|bilinear   filtro preferido (padrão bicubic)
   --no-cpu-assist       não deixa a CPU ajudar quando a GPU estiver sobrecarregada
   --budget <ms>         orçamento de GPU do passe de upscale (padrão 4.0)
   --core <n>            núcleo físico a reservar (padrão: o último)
   --no-vsync            desliga o V-Sync da saída
   --keep-app            não encerra o app quando o host fechar
+
+Forçados no app (injeta UpscalerHook.dll no Present do DXGI):
+  --fps-limit <n>       limita o app a n quadros por segundo (padrão: sem limite)
+  --frameskip <n>       pula n quadros entre cada quadro desenhado; o app é avisado
+                        de que o quadro foi apresentado mesmo quando foi pulado (padrão 0)
+  --framelock <n>       mínimo de n quadros reais por segundo que o frameskip NÃO pode pular
+  --no-inject           não injeta a DLL (sem limitador/skip/lock no app)
 
 Atalho para sair: Ctrl+Alt+Q
 ";
@@ -49,6 +62,10 @@ Atalho para sair: Ctrl+Alt+Q
                 case "--core": o.Core = int.Parse(Next(args, ref i)); break;
                 case "--no-vsync": o.VSync = false; break;
                 case "--keep-app": o.KeepAppOnExit = true; break;
+                case "--fps-limit": o.FpsLimit = ParseNum(Next(args, ref i), a); break;
+                case "--frameskip": o.FrameSkip = (int)ParseNum(Next(args, ref i), a); break;
+                case "--framelock": o.FrameLock = ParseNum(Next(args, ref i), a); break;
+                case "--no-inject": o.NoInject = true; break;
                 default:
                     // Sem "--": o primeiro argumento que não é opção já é o executável.
                     if (!a.StartsWith("--")) goto done;
@@ -59,7 +76,31 @@ Atalho para sair: Ctrl+Alt+Q
         if (i >= args.Length) throw new ArgumentException("Faltou o executável do app.");
         o.ExePath = args[i++];
         for (; i < args.Length; i++) o.AppArgs.Add(args[i]);
+        o.Validate();
         return o;
+    }
+
+    public bool WantsHook => !NoInject && (FpsLimit > 0 || FrameSkip > 0 || FrameLock > 0);
+
+    private void Validate()
+    {
+        if (FrameSkip < 0) throw new ArgumentException("--frameskip não pode ser negativo.");
+        if (FrameSkip > 0 && FpsLimit <= 0 && FrameLock > 0 && FrameLock > 1000)
+            throw new ArgumentException("--framelock muito alto.");
+        if (FpsLimit > 0 && FrameLock > FpsLimit)
+        {
+            Console.Error.WriteLine($"Aviso: --framelock {FrameLock} é maior que --fps-limit {FpsLimit}; usando {FpsLimit}.");
+            FrameLock = FpsLimit;
+        }
+        if (FrameLock > 0 && FrameSkip == 0)
+            Console.Error.WriteLine("Aviso: --framelock só faz efeito junto com --frameskip (sem skip nenhum quadro é pulado).");
+    }
+
+    private static double ParseNum(string s, string opt)
+    {
+        if (!double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double v) || v < 0 || double.IsNaN(v) || double.IsInfinity(v))
+            throw new ArgumentException($"Valor inválido para {opt}: {s}");
+        return v;
     }
 
     private static string Next(string[] args, ref int i)

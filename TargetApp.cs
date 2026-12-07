@@ -21,6 +21,12 @@ internal sealed class TargetApp : IDisposable
         };
         foreach (var a in opt.AppArgs) psi.ArgumentList.Add(a);
 
+        // Configuração lida pela UpscalerHook.dll (processos filhos herdam, mas só o principal é injetado)
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        psi.Environment["UH_FPS_LIMIT"] = opt.FpsLimit.ToString("F3", inv);
+        psi.Environment["UH_FRAMESKIP"] = opt.FrameSkip.ToString(inv);
+        psi.Environment["UH_FRAMELOCK"] = opt.FrameLock.ToString("F3", inv);
+
         var p = Process.Start(psi) ?? throw new InvalidOperationException("Não foi possível iniciar o app.");
         CoreAffinity.ApplyToApp(p, plan); // o quanto antes, para os filhos herdarem a afinidade
         return new TargetApp(opt, p);
