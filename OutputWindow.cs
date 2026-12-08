@@ -5,8 +5,9 @@ using static UpscalerHost.NativeMethods;
 namespace UpscalerHost;
 
 /// <summary>
-/// Janela de saída (padrão 1366x768), no canto da tela, por cima do app. Não rouba o foco (o teclado continua indo para o app),
-/// é excluída da captura e repassa o mouse ao app com as coordenadas convertidas.
+/// Janela de saída sem borda (cobre o monitor ou a área de trabalho, ou tem tamanho fixo), por cima do app.
+/// Não rouba o foco (o teclado continua indo para o app), é excluída da captura e repassa o mouse ao app
+/// com as coordenadas convertidas. A imagem se ajusta ao tamanho real da janela mantendo a proporção.
 /// </summary>
 internal sealed class OutputWindow : Form
 {
@@ -29,8 +30,7 @@ internal sealed class OutputWindow : Form
         TopMost = true;
         ShowInTaskbar = false;
         BackColor = System.Drawing.Color.Black;
-        var screen = Screen.PrimaryScreen!.Bounds;
-        Bounds = new System.Drawing.Rectangle(screen.Left, screen.Top, opt.DstW, opt.DstH);
+        AutoScaleMode = AutoScaleMode.None;   // o tamanho é definido em pixels físicos por SetWindowPos, sem escala do WinForms
         SetStyle(ControlStyles.Opaque | ControlStyles.AllPaintingInWmPaint, true);
     }
 
@@ -56,9 +56,25 @@ internal sealed class OutputWindow : Form
 
         RegisterHotKey(Handle, HotkeyId, MOD_CONTROL | MOD_ALT, (uint)Keys.Q);
 
-        // Coloca o app em 720p no canto da tela (atrás da janela do host)
+        // Posiciona a janela de saída em pixels físicos (sem passar pela escala de DPI do WinForms)
         var scr = Screen.PrimaryScreen!.Bounds;
-        var (cw, ch) = _app.Layout(scr.Left, scr.Top, _opt.SrcW, _opt.SrcH);
+        var work = Screen.PrimaryScreen!.WorkingArea;
+        System.Drawing.Rectangle target = _opt.Fit switch
+        {
+            "work" => work,
+            "none" => new System.Drawing.Rectangle(scr.Left, scr.Top, _opt.DstW, _opt.DstH),
+            _ => scr
+        };
+        SetWindowPos(Handle, HWND_TOPMOST, target.Left, target.Top, target.Width, target.Height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        GetClientRect(Handle, out var wr);
+        int winW = wr.Right - wr.Left, winH = wr.Bottom - wr.Top;
+        uint dpi = 96; try { dpi = GetDpiForWindow(Handle); } catch { }
+        Log.Info($"Janela de saída: modo {_opt.Fit}, monitor {scr.Width}x{scr.Height}, área de trabalho {work.Width}x{work.Height}, " +
+                 $"alvo {target.Width}x{target.Height} em ({target.Left},{target.Top}), área cliente real {winW}x{winH}, DPI {dpi} ({dpi * 100 / 96}%).");
+        if (winW < 16 || winH < 16) throw new InvalidOperationException($"Janela de saída com tamanho inválido ({winW}x{winH}).");
+
+        // Coloca o app em 720p no canto da área da janela de saída (atrás dela)
+        var (cw, ch) = _app.Layout(target.Left, target.Top, _opt.SrcW, _opt.SrcH);
         Log.Info($"Janela do app ajustada: pedido {_opt.SrcW}x{_opt.SrcH}, área cliente resultante {cw}x{ch}.");
         if (cw != _opt.SrcW || ch != _opt.SrcH)
             Log.Warn($"Aviso: o app aceitou {cw}x{ch} em vez de {_opt.SrcW}x{_opt.SrcH}. " +
@@ -67,7 +83,7 @@ internal sealed class OutputWindow : Form
         ClientToScreen(_app.Hwnd, ref origin);
         _appOriginX = origin.X; _appOriginY = origin.Y;
 
-        _renderer = new Renderer(_opt, _stats) { CaptureX = _appOriginX, CaptureY = _appOriginY };
+        _renderer = new Renderer(_opt, _stats, winW, winH) { CaptureX = _appOriginX, CaptureY = _appOriginY };
         _renderer.Initialize(Handle);
 
         _running = true;
@@ -154,6 +170,8 @@ internal sealed class OutputWindow : Form
     {
         switch (m.Msg)
         {
+            case WM_DPICHANGED:   // não deixa o WinForms redimensionar a janela (o tamanho é físico e fixo)
+                return;
             case WM_HOTKEY when m.WParam.ToInt32() == HotkeyId:
                 Close();
                 return;
@@ -192,8 +210,11 @@ internal sealed class OutputWindow : Form
             y = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
         }
 
-        int ax = Math.Clamp(x * _opt.SrcW / Math.Max(1, ClientSize.Width), 0, _opt.SrcW - 1);
-        int ay = Math.Clamp(y * _opt.SrcH / Math.Max(1, ClientSize.Height), 0, _opt.SrcH - 1);
+        // Coordenadas da janela -> coordenadas do app, descontando as barras pretas (letterbox)
+        var rd = _renderer;
+        if (rd == null) return;
+        int ax = Math.Clamp((x - rd.OutX) * _opt.SrcW / Math.Max(1, rd.OutW), 0, _opt.SrcW - 1);
+        int ay = Math.Clamp((y - rd.OutY) * _opt.SrcH / Math.Max(1, rd.OutH), 0, _opt.SrcH - 1);
 
         IntPtr lp = wheel
             ? (IntPtr)(((_appOriginY + ay) << 16) | ((_appOriginX + ax) & 0xFFFF))

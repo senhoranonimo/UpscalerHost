@@ -22,6 +22,9 @@ internal static class NativeMethods
     public const int GWL_EXSTYLE = -20;
     public const uint SWP_NOZORDER = 0x0004;
     public const uint SWP_NOACTIVATE = 0x0010;
+    public const uint SWP_SHOWWINDOW = 0x0040;
+    public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+    public const int WM_DPICHANGED = 0x02E0;
     public const int SW_RESTORE = 9;
     public const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011; // Windows 10 2004+
 
@@ -33,6 +36,7 @@ internal static class NativeMethods
     public const uint MOD_CONTROL = 0x0002;
     public const uint MOD_ALT = 0x0001;
 
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hWnd, ref POINT point);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);

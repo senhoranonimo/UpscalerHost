@@ -13,7 +13,9 @@ numa janela no canto da tela. Reserva um núcleo físico inteiro para si e tira 
 
 | Opção | Efeito |
 |---|---|
-| `--src 1280x720` / `--dst 1366x768` | resoluções de entrada e saída |
+| `--src 1280x720` | resolução em que o app é forçado a rodar |
+| `--fit screen\|work\|none` | janela de saída sem borda: `screen` cobre o monitor inteiro (padrão), `work` só a área de trabalho (sem a barra de tarefas), `none` tamanho fixo de `--dst` |
+| `--dst 1366x768` | tamanho fixo da janela de saída; implica `--fit none` |
 | `--filter bicubic\|bilinear` | filtro preferido na GPU (padrão bicúbico) |
 | `--no-cpu-assist` | impede a CPU de ajudar o upscale |
 | `--budget <ms>` | orçamento de GPU do passe de upscale (padrão 4 ms) |
@@ -38,7 +40,7 @@ Sair: **Ctrl+Alt+Q**.
 1. `CoreAffinity`: descobre os núcleos físicos (com seus threads SMT), reserva um para o host
    (prioridade alta) e restringe o app aos demais.
 2. `TargetApp`: inicia o app, espera a janela e força a área cliente para 1280x720 no canto da tela.
-3. `OutputWindow`: janela 1366x768 por cima, sem roubar foco e excluída da captura.
+3. `OutputWindow`: janela sem borda por cima (monitor inteiro, área de trabalho ou tamanho fixo), posicionada em pixels físicos, com a imagem ajustada ao tamanho real da janela mantendo a proporção (barras pretas se preciso); sem roubar foco e excluída da captura.
    O teclado continua indo para o app; o mouse é convertido (1366x768 → 1280x720) e repassado.
 4. `Renderer`: Desktop Duplication → recorta os 1280x720 → upscale em shader (Catmull-Rom ou bilinear).
 5. `AdaptiveSplit`: mede o tempo de GPU do passe. Se passar do orçamento: bicúbico → bilinear →

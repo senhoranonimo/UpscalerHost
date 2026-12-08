@@ -22,7 +22,9 @@ internal sealed unsafe class Renderer : IDisposable
     private readonly Options _opt;
     private readonly HookStats _hook;
     private int _srcW, _srcH;
-    private readonly int _dstW, _dstH;
+    private readonly int _winW, _winH;       // tamanho real (físico) da janela de saída = da swapchain
+    private readonly int _dstW, _dstH;       // retângulo da imagem dentro da janela (mantém a proporção)
+    private readonly int _ox, _oy;           // posição desse retângulo na janela (barras pretas)
     private Format _srcFormat = Format.B8G8R8A8_UNorm;
 
     private ID3D11Device _dev = null!;
@@ -71,13 +73,22 @@ internal sealed unsafe class Renderer : IDisposable
     // Posição da área do app na tela (coordenadas de tela) — só usada na fonte Desktop
     public int CaptureX, CaptureY;
 
+    public int OutX => _ox;
+    public int OutY => _oy;
+    public int OutW => _dstW;
+    public int OutH => _dstH;
+
     public string Stats { get; private set; } = "";
     public bool IsDirect => _source == Source.Direct;
 
-    public Renderer(Options opt, HookStats hook)
+    public Renderer(Options opt, HookStats hook, int winW, int winH)
     {
         _opt = opt; _hook = hook;
-        _srcW = opt.SrcW; _srcH = opt.SrcH; _dstW = opt.DstW; _dstH = opt.DstH;
+        _srcW = opt.SrcW; _srcH = opt.SrcH;
+        _winW = winW; _winH = winH;
+
+        // Maior retângulo com a proporção da origem que cabe na janela, centralizado.
+        (_dstW, _dstH, _ox, _oy) = OutputRect.Fit(winW, winH, opt.SrcW, opt.SrcH);
         _split = new AdaptiveSplit(opt.Bicubic, opt.CpuAssist, opt.GpuBudgetMs, _dstH);
         _cpuScaler = new CpuBilinear(_srcW, _srcH, _dstW, _dstH);
         _cpuBuf = (uint*)NativeMemory.AlignedAlloc((nuint)((long)_dstW * _split.MaxRows * 4), 64);
@@ -95,7 +106,7 @@ internal sealed unsafe class Renderer : IDisposable
 
         var swapDesc = new SwapChainDescription1
         {
-            Width = (uint)_dstW, Height = (uint)_dstH,
+            Width = (uint)_winW, Height = (uint)_winH,
             Format = Format.B8G8R8A8_UNorm,
             BufferUsage = Usage.RenderTargetOutput,
             BufferCount = 2,
@@ -131,7 +142,7 @@ internal sealed unsafe class Renderer : IDisposable
         _ctx.RSSetState(_raster);
 
         _timer = new GpuTimer(_dev, _ctx);
-        Log.Info($"Renderer pronto: saída {_dstW}x{_dstH}, fonte inicial Desktop Duplication, filtro {(_split.UseBicubic ? "bicubico" : "bilinear")}, " +
+        Log.Info($"Renderer pronto: janela/swapchain {_winW}x{_winH}, imagem {_dstW}x{_dstH} em ({_ox},{_oy}), fonte inicial Desktop Duplication, filtro {(_split.UseBicubic ? "bicubico" : "bilinear")}, " +
                  $"ajuda da CPU {(_opt.CpuAssist ? "ligada" : "desligada")}, V-Sync {(_opt.VSync ? "ligado" : "desligado")}, modo direto {(_opt.WantsDirect ? "pedido" : "desligado")}");
     }
 
@@ -423,10 +434,12 @@ internal sealed unsafe class Renderer : IDisposable
         int gpuRows = _dstH - cpuRows;
 
         float* cb = stackalloc float[4];
-        cb[0] = _srcW; cb[1] = _srcH; cb[2] = gpuRows; cb[3] = 0;
+        cb[0] = _srcW; cb[1] = _srcH; cb[2] = _oy + gpuRows; cb[3] = _ox;
         _ctx.UpdateSubresource(_cb, 0, null, (IntPtr)cb, 0, 0);
 
         _ctx.OMSetRenderTargets(_rtv);
+        // Com FlipDiscard o conteúdo do back buffer é indefinido: limpa para as barras pretas ficarem pretas.
+        if (_dstW != _winW || _dstH != _winH) _ctx.ClearRenderTargetView(_rtv, new Color4(0f, 0f, 0f, 1f));
         _ctx.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
         _ctx.IASetInputLayout(null);
         _ctx.VSSetShader(_vs);
@@ -439,8 +452,8 @@ internal sealed unsafe class Renderer : IDisposable
 
         if (gpuRows > 0)
         {
-            _ctx.RSSetViewport(0, 0, _dstW, _dstH);
-            _ctx.RSSetScissorRect(0, 0, _dstW, gpuRows);
+            _ctx.RSSetViewport(_ox, _oy, _dstW, _dstH);
+            _ctx.RSSetScissorRect(_ox, _oy, _ox + _dstW, _oy + gpuRows);
             _ctx.PSSetShader(_split.UseBicubic ? _psBicubic : _psBilinear);
             _ctx.Draw(3, 0);
         }
@@ -449,8 +462,8 @@ internal sealed unsafe class Renderer : IDisposable
 
         if (cpuRows > 0)
         {
-            _ctx.RSSetViewport(0, 0, _dstW, _dstH);
-            _ctx.RSSetScissorRect(0, gpuRows, _dstW, _dstH);
+            _ctx.RSSetViewport(_ox, _oy, _dstW, _dstH);
+            _ctx.RSSetScissorRect(_ox, _oy + gpuRows, _ox + _dstW, _oy + _dstH);
             _ctx.PSSetShader(_psCpu);
             _ctx.Draw(3, 0);
         }

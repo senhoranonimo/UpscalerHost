@@ -6,8 +6,8 @@ internal static class Shaders
 cbuffer CB : register(b0)
 {
     float2 srcSize;   // tamanho da textura de origem (ex.: 1280x720)
-    float  cpuTopY;   // y (em pixels de saída) onde começa a faixa feita pela CPU
-    float  pad;
+    float  cpuTopY;   // y (em pixels da janela) onde começa a faixa feita pela CPU
+    float  cpuOffX;   // x (em pixels da janela) onde começa a imagem (barras laterais)
 };
 
 Texture2D    srcTex : register(t0);
@@ -65,7 +65,7 @@ float4 PS_Bicubic(VSOut i) : SV_Target
 // Faixa pronta vinda da CPU: copia 1:1
 float4 PS_Cpu(VSOut i) : SV_Target
 {
-    return cpuTex.Load(int3((int)i.pos.x, (int)(i.pos.y - cpuTopY), 0));
+    return cpuTex.Load(int3((int)(i.pos.x - cpuOffX), (int)(i.pos.y - cpuTopY), 0));
 }
 ";
 }

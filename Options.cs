@@ -24,6 +24,10 @@ internal sealed class Options
     // "hook" = idem (mesmo comportamento, só sinaliza a intenção); "dd" = sempre Desktop Duplication.
     public string Capture = "auto";
     public bool Eco = false;        // modo econômico: bilinear, sem ajuda da CPU
+    // Janela de saída: "screen" = sem borda cobrindo o monitor inteiro, "work" = sem borda na área de trabalho
+    // (sem a barra de tarefas), "none" = janela fixa do tamanho de --dst no canto da tela.
+    public string Fit = "screen";
+    public bool FitExplicit = false, DstExplicit = false;
     public bool NoLog = false;
     public string? LogDir = null;
     public bool AutoFpsLimit = false;   // o limite foi imposto pelo modo direto (o app deixa de bloquear no vsync)
@@ -34,7 +38,10 @@ Uso:
 
 Opções:
   --src 1280x720        resolução em que o app é forçado a rodar (padrão 1280x720)
-  --dst 1366x768        resolução de saída (padrão 1366x768)
+  --dst 1366x768        tamanho fixo da janela de saída; implica --fit none (padrão 1366x768)
+  --fit screen|work|none  janela de saída sem borda: screen = cobre o monitor inteiro (padrão),
+                        work = só a área de trabalho (sem a barra de tarefas), none = tamanho fixo de --dst.
+                        A imagem se ajusta ao tamanho real da janela mantendo a proporção.
   --filter bicubic|bilinear   filtro preferido (padrão bicubic)
   --no-cpu-assist       não deixa a CPU ajudar quando a GPU estiver sobrecarregada
   --budget <ms>         orçamento de GPU do passe de upscale (padrão 4.0)
@@ -70,7 +77,12 @@ Atalho para sair: Ctrl+Alt+Q
             switch (a)
             {
                 case "--src": (o.SrcW, o.SrcH) = ParseSize(Next(args, ref i)); break;
-                case "--dst": (o.DstW, o.DstH) = ParseSize(Next(args, ref i)); break;
+                case "--dst": (o.DstW, o.DstH) = ParseSize(Next(args, ref i)); o.DstExplicit = true; break;
+                case "--fit":
+                    o.Fit = Next(args, ref i).ToLowerInvariant(); o.FitExplicit = true;
+                    if (o.Fit is not ("screen" or "work" or "none"))
+                        throw new ArgumentException("--fit aceita screen, work ou none.");
+                    break;
                 case "--filter": o.Bicubic = Next(args, ref i).Equals("bicubic", StringComparison.OrdinalIgnoreCase); break;
                 case "--no-cpu-assist": o.CpuAssist = false; break;
                 case "--budget": o.GpuBudgetMs = double.Parse(Next(args, ref i), System.Globalization.CultureInfo.InvariantCulture); break;
@@ -111,6 +123,7 @@ Atalho para sair: Ctrl+Alt+Q
     private void Validate()
     {
         if (Eco) { Bicubic = false; CpuAssist = false; }
+        if (DstExplicit && !FitExplicit) Fit = "none";   // quem pede um --dst quer esse tamanho
         if (NoInject && Capture == "hook")
         {
             Console.Error.WriteLine("Aviso: --capture hook precisa do hook; com --no-inject usando --capture dd.");
