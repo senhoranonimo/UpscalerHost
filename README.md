@@ -24,6 +24,9 @@ numa janela no canto da tela. Reserva um núcleo físico inteiro para si e tira 
 | `--frameskip <n>` | pula n quadros entre cada quadro desenhado; ao app é devolvido sucesso mesmo quando o quadro foi pulado |
 | `--framelock <n>` | mínimo de n quadros **reais**/s que o frameskip não pode pular (precisa de `--frameskip`) |
 | `--no-inject` | não injeta a DLL (limitador/skip/lock deixam de valer no app) |
+| `--capture auto\|hook\|dd` | de onde vem o quadro do app (padrão `auto`, ver "Modo direto") |
+| `--eco` | modo econômico: bilinear, sem ajuda da CPU |
+| `--log-dir <pasta>` / `--no-log` | pasta dos logs (padrão `logs\` ao lado do .exe) / desliga o log |
 
 Exemplo: `UpscalerHost --fps-limit 60 --frameskip 1 --framelock 24 -- C:\app\app.exe`
 (o app é limitado a 60 chamadas/s; metade é desenhada = 30 reais/s; nunca fica abaixo de 24 reais/s.)
@@ -40,6 +43,27 @@ Sair: **Ctrl+Alt+Q**.
 4. `Renderer`: Desktop Duplication → recorta os 1280x720 → upscale em shader (Catmull-Rom ou bilinear).
 5. `AdaptiveSplit`: mede o tempo de GPU do passe. Se passar do orçamento: bicúbico → bilinear →
    a CPU faz a faixa inferior da imagem (bilinear, em até 50% da altura). Com folga, volta ao normal.
+
+## Modo direto (uma tela só)
+
+No modo antigo (`--capture dd`) o app desenha a janela dele, o Windows a compõe, o host captura o desktop
+(Desktop Duplication) e desenha de novo: duas telas. No modo direto (`auto`, o padrão) a `UpscalerHook.dll`
+copia o back buffer do app, dentro do `Present`, para uma **textura compartilhada** (keyed mutex) e **não
+apresenta a janela do app**; o host lê essa textura e desenha só uma vez. A Desktop Duplication é desligada.
+
+- Só entra no modo direto depois de um handshake: a DLL publica a textura, o host abre e confirma. Se algo falhar,
+  o app continua apresentando normalmente e o host fica na captura do desktop.
+- Funciona com apps **D3D11, 8 bits (RGBA/BGRA), sem MSAA**. D3D12, Vulkan, OpenGL e formatos HDR/10 bits ficam na captura do desktop.
+- Como o app deixa de ser freado pelo vsync, sem `--fps-limit` o host impõe 60 fps ao app (senão ele rodaria solto).
+- O host só redesenha/apresenta quando chega quadro novo (ou a cada 250 ms por segurança).
+
+## Logs
+
+Cada execução grava `logs\upscalerhost-AAAAMMDD-HHMMSS.log` (host) e `...hook.log` (DLL dentro do app). O log do host
+tem, a cada segundo: fps de saída e quadros novos, tempo de espera/captura, tempo de desenho, tempo do `Present`,
+tempo de GPU do upscale, tempo da faixa feita pela CPU, **uso de CPU do host e do app** (100% = 1 núcleo) e os
+contadores do hook (quadros reais, pulados, forçados, entregues ao host, descartados). Também registra o ajuste da janela do app,
+launchers adotados, troca entre fonte direta e desktop, e erros com a pilha completa. Mande esses dois arquivos ao reportar problema.
 
 ## Limitador, frameskip e framelock (UpscalerHook.dll)
 

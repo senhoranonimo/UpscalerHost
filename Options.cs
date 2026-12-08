@@ -20,6 +20,14 @@ internal sealed class Options
     public double FrameLock = 0;    // mínimo de quadros reais/s que o frameskip não pode pular (0 = desligado)
     public bool NoInject = false;   // não injeta a DLL (limitador/skip/lock ficam desativados no app)
 
+    // Captura: "auto" = tenta receber o quadro direto do app (hook) e cai para Desktop Duplication;
+    // "hook" = idem (mesmo comportamento, só sinaliza a intenção); "dd" = sempre Desktop Duplication.
+    public string Capture = "auto";
+    public bool Eco = false;        // modo econômico: bilinear, sem ajuda da CPU
+    public bool NoLog = false;
+    public string? LogDir = null;
+    public bool AutoFpsLimit = false;   // o limite foi imposto pelo modo direto (o app deixa de bloquear no vsync)
+
     public const string Usage = @"
 Uso:
   UpscalerHost [opções] -- <app.exe> [argumentos do app]
@@ -33,6 +41,13 @@ Opções:
   --core <n>            núcleo físico a reservar (padrão: o último)
   --no-vsync            desliga o V-Sync da saída
   --keep-app            não encerra o app quando o host fechar
+  --capture auto|hook|dd  de onde vem o quadro do app (padrão auto):
+                        hook/auto = o hook entrega o quadro direto, o app não apresenta a janela dele
+                        (uma tela só); cai para dd sozinho se não der (D3D12, formato incomum)
+                        dd = captura do desktop (Desktop Duplication), como antes
+  --eco                 modo econômico: bilinear, sem ajuda da CPU, só redesenha quando há quadro novo
+  --log-dir <pasta>     pasta dos logs (padrão: logs\ ao lado do .exe)
+  --no-log              não gera arquivo de log
 
 Forçados no app (injeta UpscalerHook.dll no Present do DXGI):
   --fps-limit <n>       limita o app a n quadros por segundo (padrão: sem limite)
@@ -66,6 +81,14 @@ Atalho para sair: Ctrl+Alt+Q
                 case "--frameskip": o.FrameSkip = (int)ParseNum(Next(args, ref i), a); break;
                 case "--framelock": o.FrameLock = ParseNum(Next(args, ref i), a); break;
                 case "--no-inject": o.NoInject = true; break;
+                case "--eco": o.Eco = true; break;
+                case "--no-log": o.NoLog = true; break;
+                case "--log-dir": o.LogDir = Next(args, ref i); break;
+                case "--capture":
+                    o.Capture = Next(args, ref i).ToLowerInvariant();
+                    if (o.Capture is not ("auto" or "hook" or "dd"))
+                        throw new ArgumentException("--capture aceita auto, hook ou dd.");
+                    break;
                 default:
                     // Sem "--": o primeiro argumento que não é opção já é o executável.
                     if (!a.StartsWith("--")) goto done;
@@ -80,10 +103,22 @@ Atalho para sair: Ctrl+Alt+Q
         return o;
     }
 
-    public bool WantsHook => !NoInject && (FpsLimit > 0 || FrameSkip > 0 || FrameLock > 0);
+    /// <summary>O host quer receber o quadro direto do app (precisa do hook).</summary>
+    public bool WantsDirect => !NoInject && Capture != "dd";
+
+    public bool WantsHook => !NoInject && (FpsLimit > 0 || FrameSkip > 0 || FrameLock > 0 || WantsDirect);
 
     private void Validate()
     {
+        if (Eco) { Bicubic = false; CpuAssist = false; }
+        if (NoInject && Capture == "hook")
+        {
+            Console.Error.WriteLine("Aviso: --capture hook precisa do hook; com --no-inject usando --capture dd.");
+            Capture = "dd";
+        }
+        // No modo direto o app não apresenta mais a janela dele, então deixa de ser freado pelo vsync.
+        // Sem um limite o app rodaria solto, gastando CPU à toa: usa 60 fps como padrão.
+        if (WantsDirect && FpsLimit <= 0) { FpsLimit = 60; AutoFpsLimit = true; }
         if (FrameSkip < 0) throw new ArgumentException("--frameskip não pode ser negativo.");
         if (FrameSkip > 0 && FpsLimit <= 0 && FrameLock > 0 && FrameLock > 1000)
             throw new ArgumentException("--framelock muito alto.");

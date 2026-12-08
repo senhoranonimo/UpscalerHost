@@ -45,6 +45,8 @@ internal sealed class TargetApp : IDisposable
         psi.Environment["UH_FPS_LIMIT"] = opt.FpsLimit.ToString("F3", inv);
         psi.Environment["UH_FRAMESKIP"] = opt.FrameSkip.ToString(inv);
         psi.Environment["UH_FRAMELOCK"] = opt.FrameLock.ToString("F3", inv);
+        psi.Environment["UH_DIRECT"] = opt.WantsDirect ? "1" : "0";
+        if (Log.HookPath != null) psi.Environment["UH_LOG"] = Log.HookPath;
 
         var p = Process.Start(psi) ?? throw new InvalidOperationException("Não foi possível iniciar o app.");
         CoreAffinity.ApplyToApp(p, plan); // o quanto antes, para os filhos herdarem a afinidade

@@ -65,7 +65,11 @@ internal static class Injector
     }
 }
 
-/// <summary>Lê os contadores que a DLL publica em memória compartilhada.</summary>
+/// <summary>Estado do modo direto publicado pela DLL (ver struct Shared em native/hook.cpp).</summary>
+internal readonly record struct DirectInfo(uint Status, uint Gen, ulong Handle, uint W, uint H, uint ResFmt, uint ViewFmt,
+                                           uint Ack, uint AckGen, ulong Frames, ulong Dropped);
+
+/// <summary>Bloco de memória compartilhada com a DLL: contadores do hook e handshake do modo direto.</summary>
 internal sealed class HookStats : IDisposable
 {
     private MemoryMappedFile? _mmf;
@@ -81,18 +85,22 @@ internal sealed class HookStats : IDisposable
 
     public HookStats(int pid) { _name = $"Local\\UpscalerHostStats_{pid}"; }
 
+    public bool TryConnect()
+    {
+        if (_view != null) return true;
+        try
+        {
+            _mmf = MemoryMappedFile.OpenExisting(_name, MemoryMappedFileRights.ReadWrite);
+            _view = _mmf.CreateViewAccessor(0, 128, MemoryMappedFileAccess.ReadWrite);
+            return true;
+        }
+        catch { return false; }
+    }
+
     public void Poll()
     {
-        if (_view == null)
-        {
-            try
-            {
-                _mmf = MemoryMappedFile.OpenExisting(_name, MemoryMappedFileRights.Read);
-                _view = _mmf.CreateViewAccessor(0, 32, MemoryMappedFileAccess.Read);
-            }
-            catch { return; }
-        }
-        ulong presented = _view.ReadUInt64(0), skipped = _view.ReadUInt64(8), forced = _view.ReadUInt64(16), total = _view.ReadUInt64(24);
+        if (!TryConnect()) return;
+        ulong presented = _view!.ReadUInt64(0), skipped = _view.ReadUInt64(8), forced = _view.ReadUInt64(16), total = _view.ReadUInt64(24);
         HookFailed = total == ulong.MaxValue;
         Forced = forced;
 
@@ -104,6 +112,31 @@ internal sealed class HookStats : IDisposable
             SkippedFps = (skipped - _lastSkipped) / s;
         }
         _lastPresented = presented; _lastSkipped = skipped; _lastTick = now;
+    }
+
+    /// <summary>Lê o estado do modo direto (geração lida antes e depois para evitar leitura no meio de uma troca).</summary>
+    public DirectInfo? ReadDirect()
+    {
+        if (!TryConnect()) return null;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            uint gen1 = _view!.ReadUInt32(36);
+            var d = new DirectInfo(
+                _view.ReadUInt32(32), gen1, _view.ReadUInt64(40), _view.ReadUInt32(48), _view.ReadUInt32(52),
+                _view.ReadUInt32(56), _view.ReadUInt32(60), _view.ReadUInt32(64), _view.ReadUInt32(68),
+                _view.ReadUInt64(72), _view.ReadUInt64(80));
+            if (_view.ReadUInt32(36) == gen1) return d;
+        }
+        return null;
+    }
+
+    /// <summary>Confirma (1) ou recusa (2) a textura compartilhada da geração <paramref name="gen"/>.</summary>
+    public void SetAck(uint gen, uint ack)
+    {
+        if (!TryConnect()) return;
+        _view!.Write(68, gen);
+        System.Threading.Thread.MemoryBarrier();
+        _view.Write(64, ack);
     }
 
     public void Dispose() { _view?.Dispose(); _mmf?.Dispose(); }

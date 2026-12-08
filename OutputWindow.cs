@@ -59,14 +59,15 @@ internal sealed class OutputWindow : Form
         // Coloca o app em 720p no canto da tela (atrás da janela do host)
         var scr = Screen.PrimaryScreen!.Bounds;
         var (cw, ch) = _app.Layout(scr.Left, scr.Top, _opt.SrcW, _opt.SrcH);
+        Log.Info($"Janela do app ajustada: pedido {_opt.SrcW}x{_opt.SrcH}, área cliente resultante {cw}x{ch}.");
         if (cw != _opt.SrcW || ch != _opt.SrcH)
-            Console.Error.WriteLine($"Aviso: o app aceitou {cw}x{ch} em vez de {_opt.SrcW}x{_opt.SrcH}. " +
-                                    "Apps com janela de tamanho fixo ficam com borda/corte.");
+            Log.Warn($"Aviso: o app aceitou {cw}x{ch} em vez de {_opt.SrcW}x{_opt.SrcH}. " +
+                     "Apps com janela de tamanho fixo ficam com borda/corte.");
         var origin = new POINT { X = 0, Y = 0 };
         ClientToScreen(_app.Hwnd, ref origin);
         _appOriginX = origin.X; _appOriginY = origin.Y;
 
-        _renderer = new Renderer(_opt) { CaptureX = _appOriginX, CaptureY = _appOriginY };
+        _renderer = new Renderer(_opt, _stats) { CaptureX = _appOriginX, CaptureY = _appOriginY };
         _renderer.Initialize(Handle);
 
         _running = true;
@@ -80,6 +81,13 @@ internal sealed class OutputWindow : Form
         long lastStats = 0; int frames = 0;
         double minInterval = _opt.FpsLimit > 0 ? 1000.0 / _opt.FpsLimit : 0;  // limita também a saída
         double nextFrameAt = 0;
+        var self = Process.GetCurrentProcess();
+        TimeSpan lastHostCpu = self.TotalProcessorTime, lastAppCpu = TimeSpan.Zero;
+        try { lastAppCpu = _app.Process.TotalProcessorTime; } catch { }
+        int lastAppPid = _app.Process.Id;
+        long lastWallMs = 0;
+        ulong lastDelivered = 0, lastDropped = 0;
+        Log.Info("Laço de renderização iniciado.");
         try
         {
             while (_running)
@@ -104,6 +112,28 @@ internal sealed class OutputWindow : Form
                     CoreAffinity.ApplyToApp(_app.Process, _plan);
                     _app.RefreshWindow();
                     _stats.Poll();
+
+                    // ---- Linha de log por segundo ----
+                    double secs = Math.Max(0.001, (t - lastWallMs) / 1000.0);
+                    self.Refresh();
+                    TimeSpan hostCpu = self.TotalProcessorTime, appCpu = lastAppCpu;
+                    try { if (_app.Process.Id != lastAppPid) { lastAppPid = _app.Process.Id; lastAppCpu = TimeSpan.Zero; } appCpu = _app.Process.TotalProcessorTime; } catch { }
+                    double hostPct = (hostCpu - lastHostCpu).TotalSeconds / secs * 100.0;
+                    double appPct = (appCpu - lastAppCpu).TotalSeconds / secs * 100.0;
+                    lastHostCpu = hostCpu; lastAppCpu = appCpu; lastWallMs = t;
+
+                    string hookLine = "";
+                    if (_opt.WantsHook)
+                    {
+                        var di = _stats.ReadDirect();
+                        ulong del = di?.Frames ?? 0, drp = di?.Dropped ?? 0;
+                        hookLine = _stats.HookFailed ? " | HOOK FALHOU"
+                                 : !_stats.Connected ? " | hook: aguardando"
+                                 : $" | app: {_stats.RealFps:0.0} reais + {_stats.SkippedFps:0.0} pulados/s, forçados {_stats.Forced}" +
+                                   $" | entregues ao host {(del - lastDelivered) / secs:0.0}/s, descartados {(drp - lastDropped) / secs:0.0}/s";
+                        lastDelivered = del; lastDropped = drp;
+                    }
+                    Log.Info($"{_renderer.DrainPerf(secs)} | CPU host {hostPct:0}% app {appPct:0}% (100% = 1 núcleo){hookLine}");
                     string hook = !_opt.WantsHook ? ""
                         : _stats.HookFailed ? " | hook: FALHOU"
                         : !_stats.Connected ? " | hook: aguardando"
@@ -115,7 +145,7 @@ internal sealed class OutputWindow : Form
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine("Erro no loop de renderização: " + ex);
+            Log.Error("Erro no laço de renderização.", ex);
             try { BeginInvoke(Close); } catch { }
         }
     }

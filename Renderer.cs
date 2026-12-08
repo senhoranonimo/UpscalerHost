@@ -9,27 +9,43 @@ using Vortice.Mathematics;
 namespace UpscalerHost;
 
 /// <summary>
-/// Captura a área do app (Desktop Duplication), escala para a saída e apresenta.
-/// A janela do host é excluída da captura (WDA_EXCLUDEFROMCAPTURE), então a duplicação
-/// enxerga o app que está "debaixo" dela.
+/// Recebe o quadro do app, escala para a saída e apresenta. O quadro vem de uma de duas fontes:
+///  - Direct: o hook (UpscalerHook.dll) copia o back buffer do app para uma textura compartilhada e o app
+///    NÃO apresenta a janela dele (uma tela só);
+///  - Desktop: Desktop Duplication do monitor (o app apresenta a janela dele, o Windows compõe, o host captura).
+/// Começa em Desktop e passa para Direct sozinho quando o hook publica a textura e o host consegue abri-la.
 /// </summary>
 internal sealed unsafe class Renderer : IDisposable
 {
+    private enum Source { Desktop, Direct }
+
     private readonly Options _opt;
-    private readonly int _srcW, _srcH, _dstW, _dstH;
+    private readonly HookStats _hook;
+    private int _srcW, _srcH;
+    private readonly int _dstW, _dstH;
+    private Format _srcFormat = Format.B8G8R8A8_UNorm;
 
     private ID3D11Device _dev = null!;
     private ID3D11DeviceContext _ctx = null!;
     private IDXGISwapChain1 _swap = null!;
     private ID3D11RenderTargetView _rtv = null!;
-    private IDXGIOutputDuplication _dup = null!;
+    private IDXGIOutputDuplication? _dup;
     private int _outLeft, _outTop;
 
-    private ID3D11Texture2D _srcTex = null!;
-    private ID3D11ShaderResourceView _srcSrv = null!;
-    private readonly ID3D11Texture2D[] _staging = new ID3D11Texture2D[2];
-    private ID3D11Texture2D _cpuTex = null!;
-    private ID3D11ShaderResourceView _cpuSrv = null!;
+    // Fonte direta
+    private Source _source = Source.Desktop;
+    private ID3D11Texture2D? _shared;
+    private IDXGIKeyedMutex? _keyed;
+    private uint _sharedGen;
+    private int _directErrors;
+    private long _nextDirectPoll;
+    private uint _lastLoggedStatus = uint.MaxValue;
+
+    private ID3D11Texture2D? _srcTex;
+    private ID3D11ShaderResourceView? _srcSrv;
+    private readonly ID3D11Texture2D?[] _staging = new ID3D11Texture2D?[2];
+    private ID3D11Texture2D? _cpuTex;
+    private ID3D11ShaderResourceView? _cpuSrv;
 
     private ID3D11VertexShader _vs = null!;
     private ID3D11PixelShader _psBilinear = null!, _psBicubic = null!, _psCpu = null!;
@@ -39,20 +55,28 @@ internal sealed unsafe class Renderer : IDisposable
 
     private GpuTimer _timer = null!;
     private readonly AdaptiveSplit _split;
-    private readonly CpuBilinear _cpuScaler;
+    private CpuBilinear _cpuScaler;
     private uint* _cpuBuf;           // buffer da faixa feita pela CPU
     private int _stagingIdx;
     private bool _stagingPrimed;
     private double _lastCpuMs;
 
-    // Posição da área do app na tela (coordenadas de tela)
+    private bool _hasPresented;
+    private long _lastPresentTs;
+
+    // Medições (zeradas a cada DrainPerf)
+    private int _pLoops, _pNew, _pDrawn, _pIdle, _pGpuN, _pCpuN;
+    private double _pAcq, _pAcqMax, _pDraw, _pDrawMax, _pPresent, _pPresentMax, _pGpu, _pGpuMax, _pCpuStrip, _pCpuStripMax;
+
+    // Posição da área do app na tela (coordenadas de tela) — só usada na fonte Desktop
     public int CaptureX, CaptureY;
 
     public string Stats { get; private set; } = "";
+    public bool IsDirect => _source == Source.Direct;
 
-    public Renderer(Options opt)
+    public Renderer(Options opt, HookStats hook)
     {
-        _opt = opt;
+        _opt = opt; _hook = hook;
         _srcW = opt.SrcW; _srcH = opt.SrcH; _dstW = opt.DstW; _dstH = opt.DstH;
         _split = new AdaptiveSplit(opt.Bicubic, opt.CpuAssist, opt.GpuBudgetMs, _dstH);
         _cpuScaler = new CpuBilinear(_srcW, _srcH, _dstW, _dstH);
@@ -63,10 +87,11 @@ internal sealed unsafe class Renderer : IDisposable
     {
         using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory2>();
         factory.EnumAdapters1(0, out IDXGIAdapter1 adapter).CheckError();
-        adapter.EnumOutputs(0, out IDXGIOutput output).CheckError();
+        try { Log.Info($"GPU do host: {adapter.Description1.Description}"); } catch { }
 
         D3D11.D3D11CreateDevice(adapter, DriverType.Unknown, DeviceCreationFlags.BgraSupport,
             new[] { FeatureLevel.Level_11_0 }, out _dev!, out _ctx!).CheckError();
+        adapter.Dispose();
 
         var swapDesc = new SwapChainDescription1
         {
@@ -84,37 +109,8 @@ internal sealed unsafe class Renderer : IDisposable
         using (var back = _swap.GetBuffer<ID3D11Texture2D>(0))
             _rtv = _dev.CreateRenderTargetView(back);
 
-        // Duplicação do monitor
-        var desk = output.Description.DesktopCoordinates;
-        _outLeft = desk.Left; _outTop = desk.Top;
-        using var out1 = output.QueryInterface<IDXGIOutput1>();
-        _dup = out1.DuplicateOutput(_dev);
-        output.Dispose(); adapter.Dispose();
-
-        // Texturas
-        _srcTex = _dev.CreateTexture2D(new Texture2DDescription
-        {
-            Width = (uint)_srcW, Height = (uint)_srcH, MipLevels = 1, ArraySize = 1,
-            Format = Format.B8G8R8A8_UNorm, SampleDescription = new SampleDescription(1, 0),
-            Usage = ResourceUsage.Default, BindFlags = BindFlags.ShaderResource
-        });
-        _srcSrv = _dev.CreateShaderResourceView(_srcTex);
-
-        for (int i = 0; i < 2; i++)
-            _staging[i] = _dev.CreateTexture2D(new Texture2DDescription
-            {
-                Width = (uint)_srcW, Height = (uint)_srcH, MipLevels = 1, ArraySize = 1,
-                Format = Format.B8G8R8A8_UNorm, SampleDescription = new SampleDescription(1, 0),
-                Usage = ResourceUsage.Staging, CPUAccessFlags = CpuAccessFlags.Read
-            });
-
-        _cpuTex = _dev.CreateTexture2D(new Texture2DDescription
-        {
-            Width = (uint)_dstW, Height = (uint)_split.MaxRows, MipLevels = 1, ArraySize = 1,
-            Format = Format.B8G8R8A8_UNorm, SampleDescription = new SampleDescription(1, 0),
-            Usage = ResourceUsage.Default, BindFlags = BindFlags.ShaderResource
-        });
-        _cpuSrv = _dev.CreateShaderResourceView(_cpuTex);
+        CreateDuplication();
+        EnsureSource(_srcW, _srcH, Format.B8G8R8A8_UNorm);
 
         // Shaders
         _vs = CompileVs();
@@ -135,6 +131,59 @@ internal sealed unsafe class Renderer : IDisposable
         _ctx.RSSetState(_raster);
 
         _timer = new GpuTimer(_dev, _ctx);
+        Log.Info($"Renderer pronto: saída {_dstW}x{_dstH}, fonte inicial Desktop Duplication, filtro {(_split.UseBicubic ? "bicubico" : "bilinear")}, " +
+                 $"ajuda da CPU {(_opt.CpuAssist ? "ligada" : "desligada")}, V-Sync {(_opt.VSync ? "ligado" : "desligado")}, modo direto {(_opt.WantsDirect ? "pedido" : "desligado")}");
+    }
+
+    private void CreateDuplication()
+    {
+        using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory2>();
+        factory.EnumAdapters1(0, out IDXGIAdapter1 ad).CheckError();
+        ad.EnumOutputs(0, out IDXGIOutput o).CheckError();
+        var desk = o.Description.DesktopCoordinates;
+        _outLeft = desk.Left; _outTop = desk.Top;
+        using var o1 = o.QueryInterface<IDXGIOutput1>();
+        _dup = o1.DuplicateOutput(_dev);
+        o.Dispose(); ad.Dispose();
+    }
+
+    /// <summary>(Re)cria a textura de origem, o staging e a textura da CPU para o tamanho/formato atuais.</summary>
+    private void EnsureSource(int w, int h, Format fmt)
+    {
+        if (_srcTex != null && w == _srcW && h == _srcH && fmt == _srcFormat) return;
+
+        _srcSrv?.Dispose(); _srcTex?.Dispose();
+        _cpuSrv?.Dispose(); _cpuTex?.Dispose();
+        for (int i = 0; i < 2; i++) { _staging[i]?.Dispose(); _staging[i] = null; }
+
+        _srcW = w; _srcH = h; _srcFormat = fmt;
+        _cpuScaler = new CpuBilinear(_srcW, _srcH, _dstW, _dstH);
+        _stagingPrimed = false;
+
+        _srcTex = _dev.CreateTexture2D(new Texture2DDescription
+        {
+            Width = (uint)_srcW, Height = (uint)_srcH, MipLevels = 1, ArraySize = 1,
+            Format = fmt, SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Default, BindFlags = BindFlags.ShaderResource
+        });
+        _srcSrv = _dev.CreateShaderResourceView(_srcTex);
+
+        for (int i = 0; i < 2; i++)
+            _staging[i] = _dev.CreateTexture2D(new Texture2DDescription
+            {
+                Width = (uint)_srcW, Height = (uint)_srcH, MipLevels = 1, ArraySize = 1,
+                Format = fmt, SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Staging, CPUAccessFlags = CpuAccessFlags.Read
+            });
+
+        _cpuTex = _dev.CreateTexture2D(new Texture2DDescription
+        {
+            Width = (uint)_dstW, Height = (uint)_split.MaxRows, MipLevels = 1, ArraySize = 1,
+            Format = fmt, SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Default, BindFlags = BindFlags.ShaderResource
+        });
+        _cpuSrv = _dev.CreateShaderResourceView(_cpuTex);
+        Log.Info($"Textura de origem: {_srcW}x{_srcH} {fmt}");
     }
 
     private byte[] _vsBytes = Array.Empty<byte>();
@@ -154,80 +203,219 @@ internal sealed unsafe class Renderer : IDisposable
         return _dev.CreatePixelShader(blob.AsBytes());
     }
 
-    /// <summary>Captura um quadro (se houver) e apresenta. Devolve false se não havia quadro novo.</summary>
+    private static double Ms(long a, long b) => (b - a) * 1000.0 / Stopwatch.Frequency;
+
+    /// <summary>Recebe um quadro (se houver) e apresenta. Devolve true se havia quadro novo.</summary>
     public bool RenderFrame()
     {
-        bool gotNew = false;
+        long t0 = Stopwatch.GetTimestamp();
+        _pLoops++;
+
+        if (_opt.WantsDirect) PollDirect();
+        bool gotNew = _source == Source.Direct ? AcquireDirect() : AcquireDesktop();
+
+        long t1 = Stopwatch.GetTimestamp();
+        double acq = Ms(t0, t1); _pAcq += acq; if (acq > _pAcqMax) _pAcqMax = acq;
+
+        // Só redesenha quando há quadro novo (ou a cada 250 ms por segurança): apresentar de novo a mesma imagem é custo à toa.
+        bool refreshDue = !_hasPresented || t1 - _lastPresentTs > Stopwatch.Frequency / 4;
+        if (!gotNew && !refreshDue) { _pIdle++; return false; }
+        if (gotNew) _pNew++;
+
+        int cpuRows = _split.CpuRows;
+        _lastCpuMs = 0;
+        if (cpuRows > 0 && gotNew) DoCpuStrip(cpuRows);
+        DrawScene(cpuRows);
+
+        long t2 = Stopwatch.GetTimestamp();
+        _swap.Present(_opt.VSync ? 1u : 0u, PresentFlags.None).CheckError();
+        long t3 = Stopwatch.GetTimestamp();
+        _hasPresented = true; _lastPresentTs = t3;
+
+        foreach (double ms in _timer.Poll())
+        {
+            _split.Feed(ms, _lastCpuMs);
+            if (ms >= 0) { _pGpu += ms; _pGpuN++; if (ms > _pGpuMax) _pGpuMax = ms; }
+        }
+        if (cpuRows == 0) _split.Feed(-1, 0);
+
+        double draw = Ms(t1, t2), pres = Ms(t2, t3);
+        _pDrawn++;
+        _pDraw += draw; if (draw > _pDrawMax) _pDrawMax = draw;
+        _pPresent += pres; if (pres > _pPresentMax) _pPresentMax = pres;
+
+        Stats = $"{(_split.UseBicubic ? "bicubico" : "bilinear")} GPU | CPU faixa: {_split.CpuRows} linhas | fonte: {(IsDirect ? "direta" : "desktop")}";
+        return gotNew;
+    }
+
+    /// <summary>Resumo de desempenho desde a última chamada (uma linha). Zera os acumuladores.</summary>
+    public string DrainPerf(double seconds)
+    {
+        string s =
+            $"saida: {_pDrawn / seconds:0.0} fps (quadros novos {_pNew / seconds:0.0}/s, ociosos {_pIdle}) | " +
+            $"espera/captura: med {Avg(_pAcq, _pLoops):0.00} max {_pAcqMax:0.0} ms | " +
+            $"desenho(CPU submete): med {Avg(_pDraw, _pDrawn):0.00} max {_pDrawMax:0.0} ms | " +
+            $"Present: med {Avg(_pPresent, _pDrawn):0.00} max {_pPresentMax:0.0} ms | " +
+            $"GPU upscale: med {Avg(_pGpu, _pGpuN):0.00} max {_pGpuMax:0.0} ms | " +
+            $"faixa CPU: {_split.CpuRows} linhas, med {Avg(_pCpuStrip, _pCpuN):0.00} max {_pCpuStripMax:0.0} ms | " +
+            $"filtro {(_split.UseBicubic ? "bicubico" : "bilinear")} | fonte {(IsDirect ? "direta" : "desktop")}";
+        _pLoops = _pNew = _pDrawn = _pIdle = _pGpuN = _pCpuN = 0;
+        _pAcq = _pAcqMax = _pDraw = _pDrawMax = _pPresent = _pPresentMax = _pGpu = _pGpuMax = _pCpuStrip = _pCpuStripMax = 0;
+        return s;
+    }
+
+    private static double Avg(double sum, int n) => n > 0 ? sum / n : 0;
+
+    // ---- Fonte: Desktop Duplication ----
+
+    private bool AcquireDesktop()
+    {
+        if (_dup == null) return false;
         var hr = _dup.AcquireNextFrame(8, out OutduplFrameInfo info, out IDXGIResource res);
         if (hr.Success)
         {
-            gotNew = true;
             using (res)
             using (var frame = res.QueryInterface<ID3D11Texture2D>())
             {
                 int sx = Math.Max(0, CaptureX - _outLeft);
                 int sy = Math.Max(0, CaptureY - _outTop);
                 var box = new Box(sx, sy, 0, sx + _srcW, sy + _srcH, 1);
-                _ctx.CopySubresourceRegion(_srcTex, 0, 0, 0, 0, frame, 0, box);
+                _ctx.CopySubresourceRegion(_srcTex!, 0, 0, 0, 0, frame, 0, box);
             }
             _dup.ReleaseFrame();
+            return true;
         }
-        else if (hr == Vortice.DXGI.ResultCode.AccessLost)
+        if (hr == Vortice.DXGI.ResultCode.AccessLost)
         {
             // Mudança de modo de vídeo / UAC: recria a duplicação
+            Log.Warn("Desktop Duplication perdeu o acesso (mudança de modo de vídeo/UAC); recriando.");
             _dup.Dispose();
-            using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory2>();
-            factory.EnumAdapters1(0, out IDXGIAdapter1 ad).CheckError();
-            ad.EnumOutputs(0, out IDXGIOutput o).CheckError();
-            using var o1 = o.QueryInterface<IDXGIOutput1>();
-            _dup = o1.DuplicateOutput(_dev);
-            o.Dispose(); ad.Dispose();
+            CreateDuplication();
             return false;
         }
-        else if (hr != Vortice.DXGI.ResultCode.WaitTimeout)
+        if (hr != Vortice.DXGI.ResultCode.WaitTimeout) hr.CheckError();
+        return false;
+    }
+
+    // ---- Fonte: textura compartilhada entregue pelo hook ----
+
+    /// <summary>Consulta o hook a cada 200 ms: abre a textura quando ela é publicada, ou volta ao Desktop se o hook desistir.</summary>
+    private void PollDirect()
+    {
+        long now = Stopwatch.GetTimestamp();
+        if (now < _nextDirectPoll) return;
+        _nextDirectPoll = now + Stopwatch.Frequency / 5;
+
+        var info = _hook.ReadDirect();
+        if (info == null) return;
+        var d = info.Value;
+
+        if (d.Status != _lastLoggedStatus)
         {
-            hr.CheckError();
+            _lastLoggedStatus = d.Status;
+            string what = d.Status switch
+            {
+                0 => "aguardando o primeiro quadro do app",
+                1 => $"textura compartilhada publicada ({d.W}x{d.H}, geração {d.Gen})",
+                2 => "o app não usa D3D11 (provavelmente D3D12): ficando na captura do desktop",
+                3 => "formato do back buffer não suportado (só 8 bits RGBA/BGRA, sem MSAA): ficando na captura do desktop",
+                4 => "o hook desistiu do modo direto por erro: ficando na captura do desktop",
+                _ => $"status desconhecido {d.Status}"
+            };
+            Log.Info("Modo direto: " + what);
         }
 
-        if (!gotNew && _stagingPrimed) { /* reapresenta o último quadro */ }
-
-        int cpuRows = _split.CpuRows;
-        _lastCpuMs = 0;
-        if (cpuRows > 0 && gotNew) DoCpuStrip(cpuRows);
-        else if (cpuRows > 0) { /* reaproveita a faixa da CPU anterior */ }
-
-        DrawScene(cpuRows);
-        _swap.Present(_opt.VSync ? 1u : 0u, PresentFlags.None).CheckError();
-
-        foreach (double ms in _timer.Poll())
-            _split.Feed(ms, _lastCpuMs);
-        if (cpuRows == 0) _split.Feed(-1, 0);
-
-        Stats = $"{(_split.UseBicubic ? "bicubico" : "bilinear")} GPU | CPU faixa: {_split.CpuRows} linhas";
-        return gotNew;
+        bool refused = d.Ack == 2 && d.AckGen == d.Gen;
+        if (d.Status == 1 && d.Gen != _sharedGen && !refused) TryOpenShared(d);
+        else if (_source == Source.Direct && d.Status != 1) FallBackToDesktop($"o hook saiu do modo direto (status {d.Status})");
     }
+
+    private void TryOpenShared(DirectInfo d)
+    {
+        try
+        {
+            Format fmt = d.ViewFmt switch
+            {
+                28 => Format.R8G8B8A8_UNorm,
+                87 => Format.B8G8R8A8_UNorm,
+                _ => throw new NotSupportedException($"formato DXGI {d.ViewFmt} não suportado")
+            };
+            var tex = _dev.OpenSharedResource<ID3D11Texture2D>((IntPtr)(long)d.Handle);
+            var km = tex.QueryInterface<IDXGIKeyedMutex>();
+
+            EnsureSource((int)d.W, (int)d.H, fmt);
+            _keyed?.Dispose(); _shared?.Dispose();
+            _shared = tex; _keyed = km; _sharedGen = d.Gen; _directErrors = 0;
+
+            _dup?.Dispose(); _dup = null;   // acabou o custo da duplicação do desktop
+            _source = Source.Direct;
+            _hook.SetAck(d.Gen, 1);
+            Log.Info($"Modo direto ATIVO: {d.W}x{d.H} {fmt}, geração {d.Gen}. O app não apresenta mais a janela dele; Desktop Duplication desligada.");
+        }
+        catch (Exception ex)
+        {
+            Log.Error("Não consegui abrir a textura compartilhada do hook; continuo na captura do desktop.", ex);
+            _hook.SetAck(d.Gen, 2);
+            _sharedGen = d.Gen;
+        }
+    }
+
+    private bool AcquireDirect()
+    {
+        // Chave 1 = o hook entregou um quadro. Espera até 8 ms por um quadro novo.
+        var r = _keyed!.AcquireSync(1, 8);
+        if (r.Code == 0)
+        {
+            _ctx.CopyResource(_srcTex!, _shared!);
+            _keyed.ReleaseSync(0);
+            _directErrors = 0;
+            return true;
+        }
+        if (r.Code == 0x102) return false;   // WAIT_TIMEOUT: sem quadro novo
+
+        if (++_directErrors == 1) Log.Warn($"AcquireSync devolveu 0x{r.Code:X8}");
+        if (_directErrors >= 30)
+        {
+            _hook.SetAck(_sharedGen, 2);
+            FallBackToDesktop("AcquireSync falhou 30 vezes seguidas");
+        }
+        return false;
+    }
+
+    private void FallBackToDesktop(string why)
+    {
+        Log.Warn("Voltando para a captura do desktop: " + why);
+        _keyed?.Dispose(); _keyed = null;
+        _shared?.Dispose(); _shared = null;
+        _source = Source.Desktop;
+        try { CreateDuplication(); } catch (Exception ex) { Log.Error("Não consegui recriar a Desktop Duplication.", ex); }
+        EnsureSource(_opt.SrcW, _opt.SrcH, Format.B8G8R8A8_UNorm);
+    }
+
+    // ---- Desenho ----
 
     private void DoCpuStrip(int rows)
     {
-        var sw = Stopwatch.StartNew();
+        long ts = Stopwatch.GetTimestamp();
 
         // Copia o quadro atual para o staging e lê o do quadro anterior (sem travar a CPU)
         int cur = _stagingIdx, prev = 1 - _stagingIdx;
-        _ctx.CopyResource(_staging[cur], _srcTex);
+        _ctx.CopyResource(_staging[cur]!, _srcTex!);
         _stagingIdx = prev;
 
         if (!_stagingPrimed) { _stagingPrimed = true; return; }
 
-        var map = _ctx.Map(_staging[prev], 0, MapMode.Read);
+        var map = _ctx.Map(_staging[prev]!, 0, MapMode.Read);
         try
         {
             int rowStart = _dstH - rows;
             _cpuScaler.ScaleRows((byte*)map.DataPointer, (int)map.RowPitch, _cpuBuf, rowStart, _dstH);
         }
-        finally { _ctx.Unmap(_staging[prev], 0); }
+        finally { _ctx.Unmap(_staging[prev]!, 0); }
 
-        _ctx.UpdateSubresource(_cpuTex, 0, new Box(0, 0, 0, _dstW, rows, 1), (IntPtr)_cpuBuf, (uint)(_dstW * 4), 0);
-        _lastCpuMs = sw.Elapsed.TotalMilliseconds;
+        _ctx.UpdateSubresource(_cpuTex!, 0, new Box(0, 0, 0, _dstW, rows, 1), (IntPtr)_cpuBuf, (uint)(_dstW * 4), 0);
+        _lastCpuMs = Ms(ts, Stopwatch.GetTimestamp());
+        _pCpuStrip += _lastCpuMs; _pCpuN++; if (_lastCpuMs > _pCpuStripMax) _pCpuStripMax = _lastCpuMs;
     }
 
     private void DrawScene(int cpuRows)
@@ -270,6 +458,7 @@ internal sealed unsafe class Renderer : IDisposable
 
     public void Dispose()
     {
+        try { _keyed?.Dispose(); _shared?.Dispose(); } catch { }
         try { _dup?.Dispose(); } catch { }
         _timer?.Dispose();
         _swap?.Dispose();
