@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "pacer.h"
+#include "swapchains.h"
 
 namespace {
 
@@ -66,6 +67,7 @@ Shared*          g_stats = nullptr;
 bool             g_wantDirect = false;
 char             g_logPath[MAX_PATH] = {0};
 int64_t          g_lastLog = 0;
+int64_t          g_lastScLog = 0;
 uint64_t         g_presentCalls = 0;
 
 int64_t NowTicks() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
@@ -214,42 +216,61 @@ bool CreateShared(ID3D11Device* dev, const D3D11_TEXTURE2D_DESC& d, DXGI_FORMAT 
     return true;
 }
 
+ScTable g_sct;   // protegido por g_lock
+
 // Devolve true se o quadro foi entregue ao host e o Present real deve ser SUPRIMIDO.
 bool DirectDeliver(IDXGISwapChain* sc) {
     if (!g_wantDirect || !g_stats || g_d.dead) return false;
-    if (g_d.sc && g_d.sc != sc) return false;            // outra swapchain (overlay, launcher...): ignora
 
     ID3D11Texture2D* bb = nullptr;
     HRESULT hr = sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb);
-    if (FAILED(hr) || !bb) {
-        if (!g_d.sc) HookLog("swapchain %p: GetBuffer(ID3D11Texture2D) falhou (hr=0x%08lx), provavelmente nao e D3D11", (void*)sc, (unsigned long)hr);
-        g_d.sc = sc;
-        GiveUp(2, "o app nao usa D3D11", hr);
-        return false;
-    }
+    D3D11_TEXTURE2D_DESC d = {};
+    if (SUCCEEDED(hr) && bb) bb->GetDesc(&d);
 
-    D3D11_TEXTURE2D_DESC d; bb->GetDesc(&d);
-    if (!g_d.sc) {
-        if (d.Width < 320 || d.Height < 240) { bb->Release(); return false; }   // swapchain pequena: provavelmente nao e o jogo
-        g_d.sc = sc;
-        HookLog("swapchain do jogo: %p %ux%u formato %u amostras %u", (void*)sc, d.Width, d.Height, (unsigned)d.Format, d.SampleDesc.Count);
-    }
+    DXGI_FORMAT typeless = DXGI_FORMAT_UNKNOWN, view = DXGI_FORMAT_UNKNOWN;
+    bool supported = SUCCEEDED(hr) && bb && d.SampleDesc.Count == 1 && MapFormat(d.Format, &typeless, &view);
 
-    DXGI_FORMAT typeless, view;
-    if (d.SampleDesc.Count != 1 || !MapFormat(d.Format, &typeless, &view)) {
-        bb->Release();
-        GiveUp(3, "formato/MSAA do back buffer nao suportado", S_OK);
-        return false;
+    // Registra a swapchain e escolhe a principal (a maior que esta apresentando agora).
+    const void* mainSc;
+    bool changed;
+    EnterCriticalSection(&g_lock);
+    int64_t now = NowTicks();
+    ScRec* r = g_sct.Touch(sc, now);
+    bool firstSeen = r->presents == 0;
+    r->presents++;
+    if (SUCCEEDED(hr) && bb) { r->w = d.Width; r->h = d.Height; }
+    if (!supported && !r->unsupported) {
+        r->unsupported = true;
+        if (FAILED(hr)) HookLog("swapchain %p: GetBuffer(ID3D11Texture2D) falhou (hr=0x%08lx): nao e D3D11, ignorada", (void*)sc, (unsigned long)hr);
+        else HookLog("swapchain %p %ux%u formato %u amostras %u: nao suportada pelo modo direto, ignorada", (void*)sc, d.Width, d.Height, (unsigned)d.Format, d.SampleDesc.Count);
+    } else if (firstSeen && supported) {
+        HookLog("swapchain nova: %p %ux%u formato %u", (void*)sc, d.Width, d.Height, (unsigned)d.Format);
     }
+    mainSc = g_sct.ChooseMain(now, g_freq.QuadPart);
+    changed = mainSc && mainSc != (const void*)g_d.sc;
+    if (changed) {
+        HookLog("swapchain do jogo: %p %ux%u (antes: %p)", mainSc, r->sc == mainSc ? r->w : 0, r->sc == mainSc ? r->h : 0, (void*)g_d.sc);
+        g_d.sc = (IDXGISwapChain*)mainSc;
+    }
+    if (now - g_lastScLog >= g_freq.QuadPart * 5) {
+        g_lastScLog = now;
+        for (int i = 0; i < g_sct.n; i++)
+            HookLog("  swapchain %p %ux%u presents %llu%s%s", g_sct.r[i].sc, g_sct.r[i].w, g_sct.r[i].h,
+                    (unsigned long long)g_sct.r[i].presents, g_sct.r[i].unsupported ? " [ignorada]" : "",
+                    g_sct.r[i].sc == (const void*)g_d.sc ? " [principal]" : "");
+    }
+    LeaveCriticalSection(&g_lock);
+
+    if (!supported || mainSc != (const void*)sc) { if (bb) bb->Release(); return false; }
 
     ID3D11Device* dev = nullptr;
     bb->GetDevice(&dev);
-    bool needNew = !g_d.shared || g_d.dev != dev || g_d.w != d.Width || g_d.h != d.Height || g_d.fmt != d.Format;
+    bool needNew = changed || !g_d.shared || g_d.dev != dev || g_d.w != d.Width || g_d.h != d.Height || g_d.fmt != d.Format;
     if (needNew && !CreateShared(dev, d, typeless, view)) { dev->Release(); bb->Release(); return false; }
     dev->Release();
 
     bool deliver = false;
-    // O host só passa a depender do modo direto depois de abrir a textura e confirmar (ack).
+    // O host so passa a depender do modo direto depois de abrir a textura e confirmar (ack).
     if (g_stats->ack == 2 && g_stats->ackGen == g_d.gen) {
         GiveUp(4, "o host nao conseguiu abrir a textura", S_OK);
     } else if (g_stats->ack == 1 && g_stats->ackGen == g_d.gen) {

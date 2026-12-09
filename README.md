@@ -56,6 +56,8 @@ apresenta a janela do app**; o host lê essa textura e desenha só uma vez. A De
 
 - Só entra no modo direto depois de um handshake: a DLL publica a textura, o host abre e confirma. Se algo falhar,
   o app continua apresentando normalmente e o host fica na captura do desktop.
+- O host só desliga a Desktop Duplication quando o **primeiro quadro direto chegar de verdade**; se nada chegar em 3 s, recusa e fica no desktop (nunca tela preta).
+- Apps com várias swapchains (Chromium: janelas auxiliares, devtools): o hook escolhe a **maior que está apresentando** e ignora as não-D3D11/pequenas; o log do hook lista as candidatas a cada 5 s.
 - Funciona com apps **D3D11, 8 bits (RGBA/BGRA), sem MSAA**. D3D12, Vulkan, OpenGL e formatos HDR/10 bits ficam na captura do desktop.
 - Como o app deixa de ser freado pelo vsync, sem `--fps-limit` o host impõe 60 fps ao app (senão ele rodaria solto).
 - O host só redesenha/apresenta quando chega quadro novo (ou a cada 250 ms por segurança).

@@ -224,6 +224,7 @@ internal sealed unsafe class Renderer : IDisposable
 
         if (_opt.WantsDirect) PollDirect();
         bool gotNew = _source == Source.Direct ? AcquireDirect() : AcquireDesktop();
+        if (_pKeyed != null && ProbePending()) gotNew = true;
 
         long t1 = Stopwatch.GetTimestamp();
         double acq = Ms(t0, t1); _pAcq += acq; if (acq > _pAcqMax) _pAcqMax = acq;
@@ -341,8 +342,16 @@ internal sealed unsafe class Renderer : IDisposable
         else if (_source == Source.Direct && d.Status != 1) FallBackToDesktop($"o hook saiu do modo direto (status {d.Status})");
     }
 
+    // Textura aberta mas ainda não confirmada: a Desktop Duplication continua ativa até chegar o primeiro quadro de verdade.
+    private ID3D11Texture2D? _pShared;
+    private IDXGIKeyedMutex? _pKeyed;
+    private Format _pFmt;
+    private uint _pGen, _pW, _pH;
+    private long _pSince;
+
     private void TryOpenShared(DirectInfo d)
     {
+        ID3D11Texture2D? tex = null; IDXGIKeyedMutex? km = null;
         try
         {
             Format fmt = d.ViewFmt switch
@@ -351,24 +360,53 @@ internal sealed unsafe class Renderer : IDisposable
                 87 => Format.B8G8R8A8_UNorm,
                 _ => throw new NotSupportedException($"formato DXGI {d.ViewFmt} não suportado")
             };
-            var tex = _dev.OpenSharedResource<ID3D11Texture2D>((IntPtr)(long)d.Handle);
-            var km = tex.QueryInterface<IDXGIKeyedMutex>();
-
-            EnsureSource((int)d.W, (int)d.H, fmt);
-            _keyed?.Dispose(); _shared?.Dispose();
-            _shared = tex; _keyed = km; _sharedGen = d.Gen; _directErrors = 0;
-
-            _dup?.Dispose(); _dup = null;   // acabou o custo da duplicação do desktop
-            _source = Source.Direct;
-            _hook.SetAck(d.Gen, 1);
-            Log.Info($"Modo direto ATIVO: {d.W}x{d.H} {fmt}, geração {d.Gen}. O app não apresenta mais a janela dele; Desktop Duplication desligada.");
+            tex = _dev.OpenSharedResource<ID3D11Texture2D>((IntPtr)(long)d.Handle);
+            km = tex.QueryInterface<IDXGIKeyedMutex>();
+            ClearPending();
+            _sharedGen = d.Gen; _directErrors = 0;
+            _pShared = tex; _pKeyed = km; _pFmt = fmt; _pGen = d.Gen; _pW = d.W; _pH = d.H; _pSince = Stopwatch.GetTimestamp();
+            _hook.SetAck(d.Gen, 1);   // o hook começa a entregar; só trocamos de fonte quando o primeiro quadro chegar
+            Log.Info($"Modo direto: textura {d.W}x{d.H} {fmt} (geração {d.Gen}) aberta; aguardando o primeiro quadro (a captura do desktop continua ativa).");
         }
         catch (Exception ex)
         {
+            km?.Dispose(); tex?.Dispose();
             Log.Error("Não consegui abrir a textura compartilhada do hook; continuo na captura do desktop.", ex);
             _hook.SetAck(d.Gen, 2);
             _sharedGen = d.Gen;
         }
+    }
+
+    private void ClearPending()
+    {
+        _pKeyed?.Dispose(); _pKeyed = null;
+        _pShared?.Dispose(); _pShared = null;
+    }
+
+    /// <summary>Tenta pegar o primeiro quadro da textura pendente. Devolve true se promoveu para o modo direto.</summary>
+    private bool ProbePending()
+    {
+        if (_pKeyed == null) return false;
+        int hr = KeyedAcquire(_pKeyed.NativePointer, 1, 0);
+        if (hr == 0)
+        {
+            EnsureSource((int)_pW, (int)_pH, _pFmt);
+            _keyed?.Dispose(); _shared?.Dispose();
+            _shared = _pShared; _keyed = _pKeyed; _pShared = null; _pKeyed = null;
+            _ctx.CopyResource(_srcTex!, _shared!);
+            KeyedRelease(_keyed!.NativePointer, 0);
+            _dup?.Dispose(); _dup = null;
+            _source = Source.Direct;
+            Log.Info($"Modo direto ATIVO: {_pW}x{_pH} {_pFmt}, geração {_pGen}. Primeiro quadro recebido; Desktop Duplication desligada.");
+            return true;
+        }
+        if (Stopwatch.GetTimestamp() - _pSince > 3 * Stopwatch.Frequency)
+        {
+            Log.Warn($"Modo direto: nenhum quadro chegou em 3 s (geração {_pGen}); recusando e ficando na captura do desktop.");
+            _hook.SetAck(_pGen, 2);
+            ClearPending();
+        }
+        return false;
     }
 
     private bool AcquireDirect()
@@ -488,7 +526,7 @@ internal sealed unsafe class Renderer : IDisposable
 
     public void Dispose()
     {
-        try { _keyed?.Dispose(); _shared?.Dispose(); } catch { }
+        try { _keyed?.Dispose(); _shared?.Dispose(); ClearPending(); } catch { }
         try { _dup?.Dispose(); } catch { }
         _timer?.Dispose();
         _swap?.Dispose();
