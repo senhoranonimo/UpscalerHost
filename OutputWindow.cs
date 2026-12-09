@@ -76,8 +76,17 @@ internal sealed class OutputWindow : Form
         if (winW < 16 || winH < 16) throw new InvalidOperationException($"Janela de saída com tamanho inválido ({winW}x{winH}).");
 
         // Coloca o app em 720p no canto da área da janela de saída (atrás dela)
-        var (cw, ch) = _app.Layout(target.Left, target.Top, _opt.SrcW, _opt.SrcH);
-        Log.Info($"Janela do app ajustada: pedido {_opt.SrcW}x{_opt.SrcH}, área cliente resultante {cw}x{ch}.");
+        int cw, ch;
+        if (_opt.Resize)
+        {
+            (cw, ch) = _app.Layout(target.Left, target.Top, _opt.SrcW, _opt.SrcH);
+            Log.Info($"Janela do app ajustada: pedido {_opt.SrcW}x{_opt.SrcH}, área cliente resultante {cw}x{ch}.");
+        }
+        else
+        {
+            (cw, ch) = _app.ClientSize();
+            Log.Info($"Redimensionamento desligado (use --resize para forçar): o app fica com a área cliente {cw}x{ch}.");
+        }
         if (cw != _opt.SrcW || ch != _opt.SrcH)
         {
             if (cw >= 160 && ch >= 90)

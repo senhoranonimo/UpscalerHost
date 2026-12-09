@@ -50,6 +50,7 @@ internal sealed class TargetApp : IDisposable
         // Configuração lida pela UpscalerHook.dll (processos filhos herdam o ambiente)
         var inv = System.Globalization.CultureInfo.InvariantCulture;
         psi.Environment["UH_FPS_LIMIT"] = opt.FpsLimit.ToString("F3", inv);
+        psi.Environment["UH_LIMIT_BLOCK"] = opt.LimitWait ? "1" : "0";
         psi.Environment["UH_FRAMESKIP"] = opt.FrameSkip.ToString(inv);
         psi.Environment["UH_FRAMELOCK"] = opt.FrameLock.ToString("F3", inv);
         psi.Environment["UH_DIRECT"] = opt.WantsDirect ? "1" : "0";
@@ -145,6 +146,13 @@ internal sealed class TargetApp : IDisposable
         }
         SetForegroundWindow(Hwnd);
         return (cw, ch);
+    }
+
+    /// <summary>Área cliente atual da janela do app (sem forçar tamanho).</summary>
+    public (int W, int H) ClientSize()
+    {
+        GetClientRect(Hwnd, out var cr);
+        return (cr.Right - cr.Left, cr.Bottom - cr.Top);
     }
 
     // ---- Descoberta de processos ----------------------------------------------------------

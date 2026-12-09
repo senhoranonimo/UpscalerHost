@@ -74,6 +74,22 @@ int main() {
         int64_t w2 = p.WaitTicks(now);
         CHECK(w == 0 && w2 > 0, "após travada longa não há rajada de quadros");
     }
+    { // modo falso: o app roda solto (1000 Present/s); a saida real fica no limite e ninguem espera
+        Pacer p; p.Configure(24, 0, 0, 1000000, false);
+        int64_t waited = 0, real = 0;
+        for (int64_t now = 1000; now < 5000000; now += 1000) {   // 1 ms entre chamadas, 5 s
+            waited += p.WaitTicks(now);
+            if (p.Decide(now) != Decision::Skip) real++;
+        }
+        CHECK(waited == 0, "modo falso nunca espera");
+        CHECK(real >= 115 && real <= 125, "modo falso entrega ~24 quadros reais/s (5 s ~ 120)");
+    }
+    { // modo falso + frameskip 1 + framelock 12 com app a 100/s e limite 24: lock nao passa de 12 reais/s
+        Pacer p; p.Configure(24, 1, 12, 1000000, false);
+        int64_t real = 0;
+        for (int64_t now = 10000; now < 5000000; now += 10000) if (p.Decide(now) != Decision::Skip) real++;
+        CHECK(real >= 55 && real <= 125, "modo falso com skip/lock fica entre o lock e o limite");
+    }
     printf(fails ? "FALHAS: %d\n" : "TUDO OK\n", fails);
     return fails;
 }

@@ -5,7 +5,7 @@
 //   - framelock: mínimo de quadros reais por segundo que o frameskip não pode pular;
 //   - modo direto (apps D3D11 8 bits): copia o back buffer para uma textura compartilhada com o host
 //     e NÃO apresenta a janela do app (uma tela só, sem Desktop Duplication).
-// Configuração por variáveis de ambiente: UH_FPS_LIMIT, UH_FRAMESKIP, UH_FRAMELOCK, UH_DIRECT, UH_LOG.
+// Configuração por variáveis de ambiente: UH_FPS_LIMIT, UH_FRAMESKIP, UH_FRAMELOCK, UH_LIMIT_BLOCK, UH_DIRECT, UH_LOG.
 // Bloco compartilhado com o host: Local\UpscalerHostStats_<pid> (ver struct Shared).
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -395,7 +395,7 @@ DWORD WINAPI InitThread(LPVOID) {
     double limit = EnvD("UH_FPS_LIMIT"), lock = EnvD("UH_FRAMELOCK");
     int skip = (int)EnvD("UH_FRAMESKIP");
     g_wantDirect = EnvD("UH_DIRECT") > 0.5;
-    g_pacer.Configure(limit, skip, lock, g_freq.QuadPart);
+    g_pacer.Configure(limit, skip, lock, g_freq.QuadPart, EnvD("UH_LIMIT_BLOCK") > 0.5);
     HookLog("UpscalerHook carregada. limite %.2f fps, frameskip %d, framelock %.2f fps, modo direto %s, timer alta resolucao %s",
             g_pacer.limitFps, g_pacer.skipN, g_pacer.minFps, g_wantDirect ? "pedido" : "desligado", g_timer ? "sim" : "nao");
 

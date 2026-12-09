@@ -22,7 +22,9 @@ numa janela no canto da tela. Reserva um núcleo físico inteiro para si e tira 
 | `--core <n>` | núcleo físico reservado (padrão: o último) |
 | `--no-vsync` | desliga V-Sync |
 | `--keep-app` | não encerra o app ao sair |
-| `--fps-limit <n>` | limita o app a n quadros/s (segura o app no `Present`; também limita a saída) |
+| `--fps-limit <n>` | limita a saída a n quadros reais/s. Por padrão o app **não espera**: os `Present` acima do limite voltam com sucesso sem apresentar (quadro falso) e o app roda solto |
+| `--limit-wait` | o limite segura o app no `Present` (comportamento antigo) |
+| `--resize` | força a janela do app em `--src` (desligado por padrão; sem ele o app mantém o tamanho dele) |
 | `--frameskip <n>` | pula n quadros entre cada quadro desenhado; ao app é devolvido sucesso mesmo quando o quadro foi pulado |
 | `--framelock <n>` | mínimo de n quadros **reais**/s que o frameskip não pode pular (precisa de `--frameskip`) |
 | `--no-inject` | não injeta a DLL (limitador/skip/lock deixam de valer no app) |

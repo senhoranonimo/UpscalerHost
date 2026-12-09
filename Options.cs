@@ -28,6 +28,8 @@ internal sealed class Options
     // (sem a barra de tarefas), "none" = janela fixa do tamanho de --dst no canto da tela.
     public string Fit = "work";
     public bool FitExplicit = false, DstExplicit = false;
+    public bool LimitWait = false;      // o limite segura o app no Present (padrão: o app roda solto e os quadros extras viram "falsos")
+    public bool Resize = false;         // força a janela do app em --src (desligado por padrão)
     public bool NoChromiumFlags = false;   // não adiciona flags contra a oclusão a apps NW.js/Electron
     public bool NoLog = false;
     public string? LogDir = null;
@@ -94,6 +96,8 @@ Atalho para sair: Ctrl+Alt+Q
                 case "--fps-limit": o.FpsLimit = ParseNum(Next(args, ref i), a); break;
                 case "--frameskip": o.FrameSkip = (int)ParseNum(Next(args, ref i), a); break;
                 case "--framelock": o.FrameLock = ParseNum(Next(args, ref i), a); break;
+                case "--limit-wait": o.LimitWait = true; break;
+                case "--resize": o.Resize = true; break;
                 case "--no-inject": o.NoInject = true; break;
                 case "--eco": o.Eco = true; break;
                 case "--no-chromium-flags": o.NoChromiumFlags = true; break;

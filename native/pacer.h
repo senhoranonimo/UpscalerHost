@@ -9,6 +9,8 @@ struct Pacer {
     // Configuração
     double  limitFps = 0;   // 0 = sem limite (limita a taxa em que o app chama Present)
     int     skipN    = 0;   // quadros pulados entre dois desenhados (0 = não pula)
+    bool    blockLimit = true; // true: o limite segura o app no Present; false: o app roda solto e os quadros acima do limite viram "falsos"
+    int64_t nextReal = 0;      // (modo falso) próximo instante em que um quadro real é permitido
     double  minFps   = 0;   // framelock: mínimo de quadros REAIS por segundo (0 = desligado)
     int64_t freq     = 1;   // ticks por segundo
 
@@ -22,7 +24,8 @@ struct Pacer {
     // Contadores
     uint64_t presented = 0, skipped = 0, forced = 0;
 
-    void Configure(double limit, int skip, double lock, int64_t ticksPerSec) {
+    void Configure(double limit, int skip, double lock, int64_t ticksPerSec, bool block = true) {
+        blockLimit = block;
         limitFps = limit < 0 ? 0 : limit;
         skipN    = skip < 0 ? 0 : skip;
         minFps   = lock < 0 ? 0 : lock;
@@ -33,7 +36,7 @@ struct Pacer {
 
     // Quantos ticks o chamador deve esperar antes de seguir. 0 = pode seguir já.
     int64_t WaitTicks(int64_t now) {
-        if (limitFps <= 0) return 0;
+        if (limitFps <= 0 || !blockLimit) return 0;
         if (nextDeadline == 0) nextDeadline = now;
         int64_t w = nextDeadline - now;
         return w > 0 ? w : 0;
@@ -41,7 +44,7 @@ struct Pacer {
 
     // Chamar depois da espera, com o tempo atual: agenda o próximo prazo.
     void Advance(int64_t now) {
-        if (limitFps <= 0) return;
+        if (limitFps <= 0 || !blockLimit) return;
         int64_t interval = (int64_t)((double)freq / limitFps);
         if (interval < 1) interval = 1;
         nextDeadline += interval;
@@ -56,9 +59,9 @@ struct Pacer {
         }
         lastCall = now;
 
-        if (skipN == 0) { Real(now); presented++; return Decision::Present; }
-
-        if (sinceReal >= skipN) { Real(now); presented++; return Decision::Present; }
+        bool limiterOk = blockLimit || limitFps <= 0 || nextReal == 0 || now >= nextReal;
+        bool skipOk    = sinceReal >= skipN;
+        if (skipOk && limiterOk) { Real(now); presented++; return Decision::Present; }
 
         if (minFps > 0 && lastReal != 0) {
             int64_t maxGap = (int64_t)((double)freq / minFps);
@@ -71,5 +74,12 @@ struct Pacer {
     }
 
 private:
-    void Real(int64_t now) { lastReal = now; sinceReal = 0; }
+    void Real(int64_t now) {
+        lastReal = now; sinceReal = 0;
+        if (!blockLimit && limitFps > 0) {
+            int64_t interval = (int64_t)((double)freq / limitFps);
+            if (interval < 1) interval = 1;
+            nextReal = (nextReal == 0 || now >= nextReal + interval) ? now + interval : nextReal + interval;
+        }
+    }
 };
