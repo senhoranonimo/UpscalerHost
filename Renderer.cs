@@ -374,23 +374,40 @@ internal sealed unsafe class Renderer : IDisposable
     private bool AcquireDirect()
     {
         // Chave 1 = o hook entregou um quadro. Espera até 8 ms por um quadro novo.
-        var r = _keyed!.AcquireSync(1, 8);
-        if (r.Code == 0)
+        // Chamada direta ao método COM: o wrapper do Vortice devolve void, e aqui preciso distinguir
+        // S_OK (peguei a chave = há quadro) de WAIT_TIMEOUT (0x102, também "sucesso", mas sem quadro).
+        IntPtr km = _keyed!.NativePointer;
+        int hr = KeyedAcquire(km, 1, 8);
+        if (hr == 0)
         {
             _ctx.CopyResource(_srcTex!, _shared!);
-            _keyed.ReleaseSync(0);
-            _directErrors = 0;
+            int rel = KeyedRelease(km, 0);
+            if (rel < 0) { if (++_directErrors == 1) Log.Warn($"ReleaseSync devolveu 0x{rel:X8}"); }
+            else _directErrors = 0;
             return true;
         }
-        if (r.Code == 0x102) return false;   // WAIT_TIMEOUT: sem quadro novo
+        if (hr == 0x102) return false;   // WAIT_TIMEOUT: sem quadro novo
 
-        if (++_directErrors == 1) Log.Warn($"AcquireSync devolveu 0x{r.Code:X8}");
+        if (++_directErrors == 1) Log.Warn($"AcquireSync devolveu 0x{hr:X8}");
         if (_directErrors >= 30)
         {
             _hook.SetAck(_sharedGen, 2);
             FallBackToDesktop("AcquireSync falhou 30 vezes seguidas");
         }
         return false;
+    }
+
+    // IDXGIKeyedMutex: IUnknown (0-2), IDXGIObject (3-6), IDXGIDeviceSubObject::GetDevice (7), AcquireSync (8), ReleaseSync (9)
+    private static int KeyedAcquire(IntPtr keyedMutex, ulong key, uint timeoutMs)
+    {
+        var vtbl = *(IntPtr**)keyedMutex;
+        return ((delegate* unmanaged<IntPtr, ulong, uint, int>)(void*)vtbl[8])(keyedMutex, key, timeoutMs);
+    }
+
+    private static int KeyedRelease(IntPtr keyedMutex, ulong key)
+    {
+        var vtbl = *(IntPtr**)keyedMutex;
+        return ((delegate* unmanaged<IntPtr, ulong, int>)(void*)vtbl[9])(keyedMutex, key);
     }
 
     private void FallBackToDesktop(string why)
@@ -445,8 +462,8 @@ internal sealed unsafe class Renderer : IDisposable
         _ctx.VSSetShader(_vs);
         _ctx.PSSetConstantBuffer(0, _cb);
         _ctx.PSSetSampler(0, _sampler);
-        _ctx.PSSetShaderResource(0, _srcSrv);
-        _ctx.PSSetShaderResource(1, _cpuSrv);
+        _ctx.PSSetShaderResource(0, _srcSrv!);
+        _ctx.PSSetShaderResource(1, _cpuSrv!);
 
         _timer.Begin();
 
