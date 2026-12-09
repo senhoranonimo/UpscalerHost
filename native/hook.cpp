@@ -116,6 +116,8 @@ bool ShouldPresent() {
     now = NowTicks();
     g_pacer.Advance(now);
     Decision d = g_pacer.Decide(now);
+    if (g_pacer.calibratedNow)
+        HookLog("frame teste: capacidade medida %.1f fps -> limite e framelock calibrados em %.1f fps (mestre %.1f)", g_pacer.lastCapacity, g_pacer.calibrated, g_pacer.masterFps);
     g_presentCalls++;
     if (g_stats) {
         g_stats->presented = g_pacer.presented;
@@ -282,6 +284,7 @@ bool DirectDeliver(IDXGISwapChain* sc) {
             g_d.errors = 0;
             deliver = true;
         } else if (hr == (HRESULT)WAIT_TIMEOUT) {
+            g_pacer.NoteLost();
             g_stats->dropped++;      // o host ainda nao consumiu o quadro anterior: descarta este
             deliver = true;
         } else {
@@ -396,6 +399,7 @@ DWORD WINAPI InitThread(LPVOID) {
     int skip = (int)EnvD("UH_FRAMESKIP");
     g_wantDirect = EnvD("UH_DIRECT") > 0.5;
     g_pacer.Configure(limit, skip, lock, g_freq.QuadPart, EnvD("UH_LIMIT_BLOCK") > 0.5);
+    if (EnvD("UH_FRAMETEST") > 0) { g_pacer.EnableFrameTest(EnvD("UH_FRAMETEST")); HookLog("frame teste ligado: a cada %.0f s, mestre %.1f fps", EnvD("UH_FRAMETEST"), limit); }
     HookLog("UpscalerHook carregada. limite %.2f fps, frameskip %d, framelock %.2f fps, modo direto %s, timer alta resolucao %s",
             g_pacer.limitFps, g_pacer.skipN, g_pacer.minFps, g_wantDirect ? "pedido" : "desligado", g_timer ? "sim" : "nao");
 

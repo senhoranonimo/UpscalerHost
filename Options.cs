@@ -28,6 +28,7 @@ internal sealed class Options
     // (sem a barra de tarefas), "none" = janela fixa do tamanho de --dst no canto da tela.
     public string Fit = "work";
     public bool FitExplicit = false, DstExplicit = false;
+    public double FrameTest = 0;        // segundos entre calibrações do frame teste (0 = desligado)
     public bool LimitWait = false;      // o limite segura o app no Present (padrão: o app roda solto e os quadros extras viram "falsos")
     public bool Resize = false;         // força a janela do app em --src (desligado por padrão)
     public bool NoChromiumFlags = false;   // não adiciona flags contra a oclusão a apps NW.js/Electron
@@ -96,6 +97,7 @@ Atalho para sair: Ctrl+Alt+Q
                 case "--fps-limit": o.FpsLimit = ParseNum(Next(args, ref i), a); break;
                 case "--frameskip": o.FrameSkip = (int)ParseNum(Next(args, ref i), a); break;
                 case "--framelock": o.FrameLock = ParseNum(Next(args, ref i), a); break;
+                case "--frame-test": o.FrameTest = ParseNum(Next(args, ref i), a); break;
                 case "--limit-wait": o.LimitWait = true; break;
                 case "--resize": o.Resize = true; break;
                 case "--no-inject": o.NoInject = true; break;
@@ -125,7 +127,7 @@ Atalho para sair: Ctrl+Alt+Q
     /// <summary>O host quer receber o quadro direto do app (precisa do hook).</summary>
     public bool WantsDirect => !NoInject && Capture != "dd";
 
-    public bool WantsHook => !NoInject && (FpsLimit > 0 || FrameSkip > 0 || FrameLock > 0 || WantsDirect);
+    public bool WantsHook => !NoInject && (FpsLimit > 0 || FrameSkip > 0 || FrameLock > 0 || FrameTest > 0 || WantsDirect);
 
     private void Validate()
     {

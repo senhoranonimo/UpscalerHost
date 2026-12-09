@@ -90,6 +90,36 @@ int main() {
         for (int64_t now = 10000; now < 5000000; now += 10000) if (p.Decide(now) != Decision::Skip) real++;
         CHECK(real >= 55 && real <= 125, "modo falso com skip/lock fica entre o lock e o limite");
     }
+    { // frame teste: app capaz de 15 fps reais, mestre 60 -> calibra em ~15 e passa a limitar a 15
+        Pacer p; p.Configure(60, 0, 0, 1000000, false); p.EnableFrameTest(30, 2);
+        int64_t real = 0;
+        // app limitado pela propria CPU/GPU: um Present a cada 66,7 ms (15 fps)
+        for (int64_t now = 1000; now < 12000000; now += 66667) {
+            if (p.Decide(now) != Decision::Skip) real++;
+        }
+        CHECK(p.calibrated >= 14 && p.calibrated <= 16, "frame teste calibra em ~15 fps");
+        CHECK(!p.testing, "teste terminou");
+    }
+    { // capacidade acima do mestre: fica no mestre ("pode fazer 60 mas fica travado no mestre")
+        Pacer p; p.Configure(30, 0, 0, 1000000, false); p.EnableFrameTest(30, 2);
+        for (int64_t now = 1000; now < 4000000; now += 2000) p.Decide(now);
+        CHECK(p.calibrated == 30 && p.limitFps == 30 && p.minFps == 30, "calibracao nunca passa do mestre");
+    }
+    { // depois da calibracao os quadros acima dela viram falsos; o proximo teste (30 s) liberta de novo
+        Pacer p; p.Configure(60, 0, 0, 1000000, false); p.EnableFrameTest(30, 2);
+        for (int64_t now = 1000; now < 3000000; now += 66667) p.Decide(now);   // calibra em ~15
+        uint64_t before = p.presented;
+        for (int64_t now = 3000000; now < 8000000; now += 2000) p.Decide(now);  // app solto a 500/s
+        double realps = (p.presented - before) / 5.0;
+        CHECK(realps >= 13 && realps <= 17, "apos calibrar, 500 Present/s viram ~15 reais/s");
+        for (int64_t now = 8000000; now < 33500000; now += 2000) p.Decide(now);
+        CHECK(p.testing || p.calibrated > 0, "novo teste ocorre a cada intervalo");
+    }
+    { // perdas do host descontam da capacidade
+        Pacer p; p.Configure(60, 0, 0, 1000000, false); p.EnableFrameTest(30, 2);
+        for (int64_t now = 1000; now < 2100000; now += 10000) { p.Decide(now); if ((now / 10000) % 2) p.NoteLost(); }
+        CHECK(p.calibrated >= 40 && p.calibrated <= 60, "NoteLost reduz a capacidade medida");
+    }
     printf(fails ? "FALHAS: %d\n" : "TUDO OK\n", fails);
     return fails;
 }

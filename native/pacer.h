@@ -21,6 +21,18 @@ struct Pacer {
     int64_t  lastCall     = 0;
     double   dtEma        = 0;   // intervalo médio entre chamadas de Present (ticks)
 
+    // Frame teste: a cada testIntervalSec mede por testDurSec quantos quadros reais o ambiente consegue entregar
+    // (limitador/frameskip desligados) e calibra limite e framelock para essa capacidade, nunca acima do mestre.
+    double  testIntervalSec = 0;      // 0 = desligado
+    double  testDurSec      = 2.0;
+    double  testFloorFps    = 5.0;    // calibração nunca desce disto (evita travar o app por uma medição ruim)
+    double  masterFps       = 0;      // limite mestre (--fps-limit); 0 = sem teto
+    double  baseLock        = 0;      // framelock pedido pelo usuário
+    bool    testing = false, testStarted = false, calibratedNow = false;
+    int64_t testStart = 0, nextTest = 0;
+    uint64_t testCount = 0, testLost = 0;
+    double  lastCapacity = 0, calibrated = 0;
+
     // Contadores
     uint64_t presented = 0, skipped = 0, forced = 0;
 
@@ -32,11 +44,45 @@ struct Pacer {
         freq     = ticksPerSec > 0 ? ticksPerSec : 1;
         // Framelock acima do limite seria impossível: o limite vence.
         if (limitFps > 0 && minFps > limitFps) minFps = limitFps;
+        masterFps = limitFps; baseLock = minFps;
+    }
+
+    void EnableFrameTest(double intervalSec, double durSec = 2.0) {
+        testIntervalSec = intervalSec < 0 ? 0 : intervalSec;
+        testDurSec = durSec > 0 ? durSec : 2.0;
+    }
+
+    // O host não conseguiu consumir um quadro entregue durante o teste: conta contra a capacidade.
+    void NoteLost() { if (testing) testLost++; }
+
+    // Chamar a cada Decide, antes de decidir. Devolve true se acabou de terminar uma calibração.
+    bool TickTest(int64_t now) {
+        calibratedNow = false;
+        if (testIntervalSec <= 0) return false;
+        if (!testStarted) { testStarted = true; testing = true; testStart = now; testCount = testLost = 0; }
+        else if (!testing && now >= nextTest) { testing = true; testStart = now; testCount = testLost = 0; }
+        if (testing && (double)(now - testStart) >= testDurSec * (double)freq) {
+            double secs = (double)(now - testStart) / (double)freq;
+            double ok = testCount > testLost ? (double)(testCount - testLost) : 0.0;
+            lastCapacity = ok / secs;
+            double c = lastCapacity;
+            if (masterFps > 0 && c > masterFps) c = masterFps;
+            if (c < testFloorFps) c = testFloorFps;
+            if (masterFps > 0 && c > masterFps) c = masterFps;
+            calibrated = c;
+            limitFps = c;
+            minFps = c;            // framelock calibrado: o piso real é a capacidade medida
+            testing = false;
+            nextTest = now + (int64_t)(testIntervalSec * (double)freq);
+            nextReal = 0; nextDeadline = 0;
+            calibratedNow = true;
+        }
+        return calibratedNow;
     }
 
     // Quantos ticks o chamador deve esperar antes de seguir. 0 = pode seguir já.
     int64_t WaitTicks(int64_t now) {
-        if (limitFps <= 0 || !blockLimit) return 0;
+        if (limitFps <= 0 || !blockLimit || testing) return 0;
         if (nextDeadline == 0) nextDeadline = now;
         int64_t w = nextDeadline - now;
         return w > 0 ? w : 0;
@@ -44,7 +90,7 @@ struct Pacer {
 
     // Chamar depois da espera, com o tempo atual: agenda o próximo prazo.
     void Advance(int64_t now) {
-        if (limitFps <= 0 || !blockLimit) return;
+        if (limitFps <= 0 || !blockLimit || testing) return;
         int64_t interval = (int64_t)((double)freq / limitFps);
         if (interval < 1) interval = 1;
         nextDeadline += interval;
@@ -58,6 +104,10 @@ struct Pacer {
             dtEma = dtEma == 0 ? dt : dtEma * 0.9 + dt * 0.1;
         }
         lastCall = now;
+
+        TickTest(now);
+        if (testing) { testCount++; Real(now); presented++; return Decision::Present; }
+
 
         bool limiterOk = blockLimit || limitFps <= 0 || nextReal == 0 || now >= nextReal;
         bool skipOk    = sinceReal >= skipN;

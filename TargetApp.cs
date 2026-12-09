@@ -51,6 +51,7 @@ internal sealed class TargetApp : IDisposable
         var inv = System.Globalization.CultureInfo.InvariantCulture;
         psi.Environment["UH_FPS_LIMIT"] = opt.FpsLimit.ToString("F3", inv);
         psi.Environment["UH_LIMIT_BLOCK"] = opt.LimitWait ? "1" : "0";
+        psi.Environment["UH_FRAMETEST"] = opt.FrameTest.ToString("F1", inv);
         psi.Environment["UH_FRAMESKIP"] = opt.FrameSkip.ToString(inv);
         psi.Environment["UH_FRAMELOCK"] = opt.FrameLock.ToString("F3", inv);
         psi.Environment["UH_DIRECT"] = opt.WantsDirect ? "1" : "0";
