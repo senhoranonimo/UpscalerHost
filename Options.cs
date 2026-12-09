@@ -26,8 +26,9 @@ internal sealed class Options
     public bool Eco = false;        // modo econômico: bilinear, sem ajuda da CPU
     // Janela de saída: "screen" = sem borda cobrindo o monitor inteiro, "work" = sem borda na área de trabalho
     // (sem a barra de tarefas), "none" = janela fixa do tamanho de --dst no canto da tela.
-    public string Fit = "screen";
+    public string Fit = "work";
     public bool FitExplicit = false, DstExplicit = false;
+    public bool NoChromiumFlags = false;   // não adiciona flags contra a oclusão a apps NW.js/Electron
     public bool NoLog = false;
     public string? LogDir = null;
     public bool AutoFpsLimit = false;   // o limite foi imposto pelo modo direto (o app deixa de bloquear no vsync)
@@ -39,8 +40,8 @@ Uso:
 Opções:
   --src 1280x720        resolução em que o app é forçado a rodar (padrão 1280x720)
   --dst 1366x768        tamanho fixo da janela de saída; implica --fit none (padrão 1366x768)
-  --fit screen|work|none  janela de saída sem borda: screen = cobre o monitor inteiro (padrão),
-                        work = só a área de trabalho (sem a barra de tarefas), none = tamanho fixo de --dst.
+  --fit work|screen|none  janela de saída sem borda: work = área de trabalho, como maximizar (padrão),
+                        screen = cobre o monitor inteiro (inclusive a barra de tarefas), none = tamanho fixo de --dst.
                         A imagem se ajusta ao tamanho real da janela mantendo a proporção.
   --filter bicubic|bilinear   filtro preferido (padrão bicubic)
   --no-cpu-assist       não deixa a CPU ajudar quando a GPU estiver sobrecarregada
@@ -55,6 +56,7 @@ Opções:
   --eco                 modo econômico: bilinear, sem ajuda da CPU, só redesenha quando há quadro novo
   --log-dir <pasta>     pasta dos logs (padrão: logs\ ao lado do .exe)
   --no-log              não gera arquivo de log
+  --no-chromium-flags   não adiciona flags anti-pausa a apps NW.js/Electron (que o host detecta sozinho)
 
 Forçados no app (injeta UpscalerHook.dll no Present do DXGI):
   --fps-limit <n>       limita o app a n quadros por segundo (padrão: sem limite)
@@ -94,6 +96,7 @@ Atalho para sair: Ctrl+Alt+Q
                 case "--framelock": o.FrameLock = ParseNum(Next(args, ref i), a); break;
                 case "--no-inject": o.NoInject = true; break;
                 case "--eco": o.Eco = true; break;
+                case "--no-chromium-flags": o.NoChromiumFlags = true; break;
                 case "--no-log": o.NoLog = true; break;
                 case "--log-dir": o.LogDir = Next(args, ref i); break;
                 case "--capture":

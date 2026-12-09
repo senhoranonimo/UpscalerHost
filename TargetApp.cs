@@ -38,7 +38,14 @@ internal sealed class TargetApp : IDisposable
             UseShellExecute = false,
             WorkingDirectory = dir
         };
-        foreach (var a in opt.AppArgs) psi.ArgumentList.Add(a);
+        var userArgs = new List<string>(opt.AppArgs);
+        if (!opt.NoChromiumFlags && ChromiumFlags.LooksLikeChromiumApp(dir))
+        {
+            userArgs = ChromiumFlags.Apply(userArgs);
+            Log.Info("App baseado em Chromium (NW.js/Electron) detectado: adicionadas flags contra a pausa de janelas cobertas " +
+                     $"({string.Join(' ', userArgs.Except(opt.AppArgs))}). Use --no-chromium-flags para desligar.");
+        }
+        foreach (var a in userArgs) psi.ArgumentList.Add(a);
 
         // Configuração lida pela UpscalerHook.dll (processos filhos herdam o ambiente)
         var inv = System.Globalization.CultureInfo.InvariantCulture;
@@ -118,17 +125,41 @@ internal sealed class TargetApp : IDisposable
     {
         if (IsIconic(Hwnd)) ShowWindow(Hwnd, SW_RESTORE);
 
+        // Primeiro palpite com a moldura padrão do Windows; janelas que desenham a própria moldura
+        // (Chromium/NW.js, Electron, launchers) acertam só depois: mede a área cliente real e corrige a diferença.
         var r = new RECT { Left = 0, Top = 0, Right = w, Bottom = h };
         AdjustWindowRectEx(ref r, GetStyle(Hwnd), GetMenu(Hwnd) != IntPtr.Zero, GetExStyle(Hwnd));
-        SetWindowPos(Hwnd, IntPtr.Zero, x, y, r.Right - r.Left, r.Bottom - r.Top, SWP_NOZORDER | SWP_NOACTIVATE);
-        Thread.Sleep(300); // dá tempo do app reagir ao resize
-
-        GetClientRect(Hwnd, out var cr);
+        int ow = r.Right - r.Left, oh = r.Bottom - r.Top;
+        int cw = 0, ch = 0;
+        for (int attempt = 1; attempt <= 4; attempt++)
+        {
+            SetWindowPos(Hwnd, IntPtr.Zero, x, y, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE);
+            Thread.Sleep(350); // dá tempo do app reagir ao resize
+            GetClientRect(Hwnd, out var cr);
+            cw = cr.Right - cr.Left; ch = cr.Bottom - cr.Top;
+            Log.Info($"Ajuste da janela do app, tentativa {attempt}: janela {ow}x{oh} -> área cliente {cw}x{ch} (alvo {w}x{h}).");
+            if (cw == w && ch == h) break;
+            int nw = ow + (w - cw), nh = oh + (h - ch);
+            if (nw < 200 || nh < 150 || (nw == ow && nh == oh)) break;
+            ow = nw; oh = nh;
+        }
         SetForegroundWindow(Hwnd);
-        return (cr.Right - cr.Left, cr.Bottom - cr.Top);
+        return (cw, ch);
     }
 
     // ---- Descoberta de processos ----------------------------------------------------------
+
+    /// <summary>PIDs vivos do app: o processo lançado, seus descendentes e processos novos da pasta do jogo.</summary>
+    public List<int> FamilyPids()
+    {
+        GrowFamily();
+        var alive = new List<int>();
+        foreach (int pid in _family.ToArray())
+        {
+            try { using var p = Process.GetProcessById(pid); if (!p.HasExited) alive.Add(pid); } catch { }
+        }
+        return alive;
+    }
 
     private bool AnyFamilyAlive()
     {

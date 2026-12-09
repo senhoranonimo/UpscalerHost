@@ -21,10 +21,12 @@ internal sealed class OutputWindow : Form
     private const int HotkeyId = 1;
 
     private readonly HookStats _stats;
+    private readonly HookManager _hooks;
+    private volatile bool _scanning;
 
-    public OutputWindow(Options opt, TargetApp app, CorePlan plan, HookStats stats)
+    public OutputWindow(Options opt, TargetApp app, CorePlan plan, HookStats stats, HookManager hooks)
     {
-        _opt = opt; _app = app; _plan = plan; _stats = stats;
+        _opt = opt; _app = app; _plan = plan; _stats = stats; _hooks = hooks;
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
         TopMost = true;
@@ -77,8 +79,17 @@ internal sealed class OutputWindow : Form
         var (cw, ch) = _app.Layout(target.Left, target.Top, _opt.SrcW, _opt.SrcH);
         Log.Info($"Janela do app ajustada: pedido {_opt.SrcW}x{_opt.SrcH}, área cliente resultante {cw}x{ch}.");
         if (cw != _opt.SrcW || ch != _opt.SrcH)
-            Log.Warn($"Aviso: o app aceitou {cw}x{ch} em vez de {_opt.SrcW}x{_opt.SrcH}. " +
-                     "Apps com janela de tamanho fixo ficam com borda/corte.");
+        {
+            if (cw >= 160 && ch >= 90)
+            {
+                // O app não aceitou o tamanho pedido: captura a área cliente inteira, do jeito que ficou, em vez de cortar.
+                Log.Warn($"O app não aceitou {_opt.SrcW}x{_opt.SrcH}; usando a área cliente real {cw}x{ch} como origem " +
+                         "(a imagem será ajustada a essa proporção, sem cortar).");
+                _opt.SrcW = cw; _opt.SrcH = ch;
+            }
+            else
+                Log.Warn($"Aviso: o app ficou com área cliente {cw}x{ch}, tamanho inválido; mantendo {_opt.SrcW}x{_opt.SrcH}.");
+        }
         var origin = new POINT { X = 0, Y = 0 };
         ClientToScreen(_app.Hwnd, ref origin);
         _appOriginX = origin.X; _appOriginY = origin.Y;
@@ -91,6 +102,24 @@ internal sealed class OutputWindow : Form
         _loop.Start();
     }
 
+    /// <summary>CPU usada pelos processos do app desde a última chamada, em segundos de CPU (soma da família).</summary>
+    private double FamilyCpuDelta(Dictionary<int, TimeSpan> last)
+    {
+        double total = 0;
+        foreach (int pid in _app.FamilyPids())
+        {
+            try
+            {
+                using var p = Process.GetProcessById(pid);
+                TimeSpan t = p.TotalProcessorTime;
+                if (last.TryGetValue(pid, out var prev)) total += (t - prev).TotalSeconds;
+                last[pid] = t;
+            }
+            catch { }
+        }
+        return total;
+    }
+
     private void RenderLoop()
     {
         var sw = Stopwatch.StartNew();
@@ -98,9 +127,9 @@ internal sealed class OutputWindow : Form
         double minInterval = _opt.FpsLimit > 0 ? 1000.0 / _opt.FpsLimit : 0;  // limita também a saída
         double nextFrameAt = 0;
         var self = Process.GetCurrentProcess();
-        TimeSpan lastHostCpu = self.TotalProcessorTime, lastAppCpu = TimeSpan.Zero;
-        try { lastAppCpu = _app.Process.TotalProcessorTime; } catch { }
-        int lastAppPid = _app.Process.Id;
+        TimeSpan lastHostCpu = self.TotalProcessorTime;
+        var famCpu = new Dictionary<int, TimeSpan>();   // CPU acumulada por processo do app (soma da família)
+        FamilyCpuDelta(famCpu);                          // só registra os valores iniciais
         long lastWallMs = 0;
         ulong lastDelivered = 0, lastDropped = 0;
         Log.Info("Laço de renderização iniciado.");
@@ -132,24 +161,33 @@ internal sealed class OutputWindow : Form
                     // ---- Linha de log por segundo ----
                     double secs = Math.Max(0.001, (t - lastWallMs) / 1000.0);
                     self.Refresh();
-                    TimeSpan hostCpu = self.TotalProcessorTime, appCpu = lastAppCpu;
-                    try { if (_app.Process.Id != lastAppPid) { lastAppPid = _app.Process.Id; lastAppCpu = TimeSpan.Zero; } appCpu = _app.Process.TotalProcessorTime; } catch { }
+                    TimeSpan hostCpu = self.TotalProcessorTime;
                     double hostPct = (hostCpu - lastHostCpu).TotalSeconds / secs * 100.0;
-                    double appPct = (appCpu - lastAppCpu).TotalSeconds / secs * 100.0;
-                    lastHostCpu = hostCpu; lastAppCpu = appCpu; lastWallMs = t;
+                    double appPct = FamilyCpuDelta(famCpu) / secs * 100.0;
+                    lastHostCpu = hostCpu; lastWallMs = t;
+
+                    // Procura processos novos do app que precisem do hook (fora da thread de render: injetar pode demorar)
+                    if (_opt.WantsHook && !_scanning)
+                    {
+                        _scanning = true;
+                        Task.Run(() => { try { _hooks.Scan(); } catch (Exception ex) { Log.Warn("Varredura de hooks falhou: " + ex.Message); } finally { _scanning = false; } });
+                    }
 
                     string hookLine = "";
                     if (_opt.WantsHook)
                     {
                         var di = _stats.ReadDirect();
                         ulong del = di?.Frames ?? 0, drp = di?.Dropped ?? 0;
-                        hookLine = _stats.HookFailed ? " | HOOK FALHOU"
-                                 : !_stats.Connected ? " | hook: aguardando"
-                                 : $" | app: {_stats.RealFps:0.0} reais + {_stats.SkippedFps:0.0} pulados/s, forçados {_stats.Forced}" +
-                                   $" | entregues ao host {(del - lastDelivered) / secs:0.0}/s, descartados {(drp - lastDropped) / secs:0.0}/s";
+                        double dDel = del >= lastDelivered ? (del - lastDelivered) / secs : 0;
+                        double dDrp = drp >= lastDropped ? (drp - lastDropped) / secs : 0;
+                        hookLine = _stats.HookFailed ? $" | HOOK FALHOU ({_stats.LinkSummary})"
+                                 : !_stats.Connected ? " | hook: aguardando o bloco da DLL"
+                                 : _stats.ActivePid == 0 ? $" | hook: nenhum processo chamou Present ainda (hook em: {_stats.LinkSummary})"
+                                 : $" | app (PID {_stats.ActivePid}): {_stats.RealFps:0.0} reais + {_stats.SkippedFps:0.0} pulados/s, forçados {_stats.Forced}" +
+                                   $" | entregues ao host {dDel:0.0}/s, descartados {dDrp:0.0}/s | hook em: {_stats.LinkSummary}";
                         lastDelivered = del; lastDropped = drp;
                     }
-                    Log.Info($"{_renderer.DrainPerf(secs)} | CPU host {hostPct:0}% app {appPct:0}% (100% = 1 núcleo){hookLine}");
+                    Log.Info($"{_renderer.DrainPerf(secs)} | CPU host {hostPct:0}% app(todos os processos) {appPct:0}% (100% = 1 núcleo){hookLine}");
                     string hook = !_opt.WantsHook ? ""
                         : _stats.HookFailed ? " | hook: FALHOU"
                         : !_stats.Connected ? " | hook: aguardando"

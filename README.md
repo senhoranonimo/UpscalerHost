@@ -14,7 +14,7 @@ numa janela no canto da tela. Reserva um núcleo físico inteiro para si e tira 
 | Opção | Efeito |
 |---|---|
 | `--src 1280x720` | resolução em que o app é forçado a rodar |
-| `--fit screen\|work\|none` | janela de saída sem borda: `screen` cobre o monitor inteiro (padrão), `work` só a área de trabalho (sem a barra de tarefas), `none` tamanho fixo de `--dst` |
+| `--fit work\|screen\|none` | janela de saída sem borda: `work` = área de trabalho, como o botão maximizar, sem cobrir a barra de tarefas (padrão); `screen` = monitor inteiro, inclusive a barra; `none` = tamanho fixo de `--dst` |
 | `--dst 1366x768` | tamanho fixo da janela de saída; implica `--fit none` |
 | `--filter bicubic\|bilinear` | filtro preferido na GPU (padrão bicúbico) |
 | `--no-cpu-assist` | impede a CPU de ajudar o upscale |
@@ -27,6 +27,7 @@ numa janela no canto da tela. Reserva um núcleo físico inteiro para si e tira 
 | `--framelock <n>` | mínimo de n quadros **reais**/s que o frameskip não pode pular (precisa de `--frameskip`) |
 | `--no-inject` | não injeta a DLL (limitador/skip/lock deixam de valer no app) |
 | `--capture auto\|hook\|dd` | de onde vem o quadro do app (padrão `auto`, ver "Modo direto") |
+| `--no-chromium-flags` | não adiciona as flags anti-pausa a apps NW.js/Electron (o host os detecta sozinho) |
 | `--eco` | modo econômico: bilinear, sem ajuda da CPU |
 | `--log-dir <pasta>` / `--no-log` | pasta dos logs (padrão `logs\` ao lado do .exe) / desliga o log |
 
@@ -58,6 +59,20 @@ apresenta a janela do app**; o host lê essa textura e desenha só uma vez. A De
 - Funciona com apps **D3D11, 8 bits (RGBA/BGRA), sem MSAA**. D3D12, Vulkan, OpenGL e formatos HDR/10 bits ficam na captura do desktop.
 - Como o app deixa de ser freado pelo vsync, sem `--fps-limit` o host impõe 60 fps ao app (senão ele rodaria solto).
 - O host só redesenha/apresenta quando chega quadro novo (ou a cada 250 ms por segurança).
+
+## Apps Chromium (NW.js, Electron) e vários processos
+
+- O Chromium renderiza em um **processo filho de GPU**, e é ele quem chama `Present`. O host injeta a DLL no processo principal
+  e em cada processo do app que carregou `dxgi.dll` (e continua varrendo durante a execução), e usa o processo que mais chama `Present`.
+  O log mostra `hook em: <pids>` e `app (PID n)`.
+- O Chromium pausa ou reduz a renderização de uma janela **totalmente coberta** por outra (oclusão nativa de janelas), e a janela do host
+  cobre a do app. Para apps NW.js/Electron (detectados por `icudtl.dat` + arquivos do runtime) o host acrescenta
+  `--disable-features=CalculateNativeWinOcclusion`, `--disable-backgrounding-occluded-windows`, `--disable-renderer-backgrounding` e
+  `--disable-background-timer-throttling`. Desligue com `--no-chromium-flags`.
+- Se o app tiver sandbox (Electron costuma ter), o processo de GPU pode recusar a DLL ou não deixar o host abrir o bloco compartilhado:
+  o log diz "O app recusou carregar a DLL" ou "sem bloco". NW.js roda sem sandbox por padrão.
+- A janela do app é ajustada por tentativas até a área cliente ficar exatamente no tamanho pedido; se o app não aceitar,
+  o host usa a área cliente real como origem (sem cortar a imagem).
 
 ## Logs
 

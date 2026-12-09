@@ -57,26 +57,17 @@ internal static class Program
         Log.Info($"Janela do app encontrada: processo {app.Process.ProcessName} (PID {app.Process.Id}), janela 0x{app.Hwnd.ToInt64():X}.");
 
         // 3) Limitador de FPS / frameskip / framelock: injeta a DLL que intercepta o Present do app.
-        using var stats = new HookStats(app.Process.Id);
-        if (opt.WantsHook)
-        {
-            string? why = Injector.Inject(app.Process.Id);
-            if (why == null)
-            {
-                string msg = $"Hook injetado no app: limite {(opt.FpsLimit > 0 ? opt.FpsLimit + " fps" : "off")}, " +
-                             $"frameskip {opt.FrameSkip}, framelock {(opt.FrameLock > 0 ? opt.FrameLock + " fps" : "off")}, " +
-                             $"modo direto {(opt.WantsDirect ? "pedido" : "off")}.";
-                Console.WriteLine(msg); Log.Info(msg);
-            }
-            else
-                Log.Warn("Aviso: hook NÃO instalado — " + why);
-        }
+        // Em apps Chromium/NW.js/Electron quem chama Present é o processo de GPU (filho), então o HookManager
+        // injeta no processo principal e em cada processo do app que usa o DXGI (e continua olhando durante a execução).
+        using var stats = new HookStats();
+        var hooks = new HookManager(opt, app, stats);
+        hooks.Scan();
 
         // 4) Janela de saída; o app é forçado à resolução de origem por trás dela.
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         Console.WriteLine($"Rodando {opt.SrcW}x{opt.SrcH} → {opt.DstW}x{opt.DstH}. Ctrl+Alt+Q para sair.");
-        Application.Run(new OutputWindow(opt, app, plan, stats));
+        Application.Run(new OutputWindow(opt, app, plan, stats, hooks));
         Log.Info("UpscalerHost encerrado.");
         Log.Close();
         return 0;

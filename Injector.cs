@@ -25,6 +25,19 @@ internal static class Injector
 
     public static string DllPath => Path.Combine(AppContext.BaseDirectory, DllName);
 
+    /// <summary>O processo tem este módulo carregado (ex.: dxgi.dll)? Falso se não der para ler.</summary>
+    public static bool HasModule(int pid, string moduleName)
+    {
+        try
+        {
+            using var p = System.Diagnostics.Process.GetProcessById(pid);
+            foreach (System.Diagnostics.ProcessModule m in p.Modules)
+                if (string.Equals(m.ModuleName, moduleName, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        catch { }
+        return false;
+    }
+
     /// <summary>Devolve null se deu certo, ou o motivo da falha.</summary>
     public static string? Inject(int pid)
     {
@@ -69,75 +82,168 @@ internal static class Injector
 internal readonly record struct DirectInfo(uint Status, uint Gen, ulong Handle, uint W, uint H, uint ResFmt, uint ViewFmt,
                                            uint Ack, uint AckGen, ulong Frames, ulong Dropped);
 
-/// <summary>Bloco de memória compartilhada com a DLL: contadores do hook e handshake do modo direto.</summary>
+/// <summary>
+/// Blocos de memória compartilhada com a DLL, um por processo injetado (apps Chromium/Electron/Unity renderizam
+/// em um processo filho). Escolhe como "ativo" o processo que mais chama Present e usa o bloco dele.
+/// </summary>
 internal sealed class HookStats : IDisposable
 {
-    private MemoryMappedFile? _mmf;
-    private MemoryMappedViewAccessor? _view;
-    private readonly string _name;
-    private ulong _lastPresented, _lastSkipped; private long _lastTick;
+    private sealed class Link
+    {
+        public int Pid;
+        public MemoryMappedFile? Mmf;
+        public MemoryMappedViewAccessor? View;
+        public long NextTry;
+        public ulong LastPresented, LastSkipped, Total;
+        public bool Failed;
+    }
 
-    public bool Connected => _view != null;
-    public bool HookFailed { get; private set; }
+    private readonly List<Link> _links = new();
+    private Link? _active;
+    private long _lastTick;
+
+    public bool Connected => _links.Any(l => l.View != null);
+    public bool HookFailed => _links.Count > 0 && _links.All(l => l.Failed);
+    public int ActivePid => _active?.Pid ?? 0;
+    public string LinkSummary => _links.Count == 0 ? "nenhum" :
+        string.Join(", ", _links.Select(l => $"{l.Pid}{(l.Failed ? "(falhou)" : l.View == null ? "(sem bloco)" : $"({l.Total} Present)")}"));
     public double RealFps { get; private set; }
     public double SkippedFps { get; private set; }
     public ulong Forced { get; private set; }
 
-    public HookStats(int pid) { _name = $"Local\\UpscalerHostStats_{pid}"; }
+    public HookStats() { }
 
-    public bool TryConnect()
+    public void AddPid(int pid)
     {
-        if (_view != null) return true;
+        lock (_links) { if (!_links.Any(l => l.Pid == pid)) _links.Add(new Link { Pid = pid }); }
+    }
+
+    private static bool TryConnect(Link l)
+    {
+        if (l.View != null) return true;
+        long now = Environment.TickCount64;
+        if (now < l.NextTry) return false;
+        l.NextTry = now + 500;
         try
         {
-            _mmf = MemoryMappedFile.OpenExisting(_name, MemoryMappedFileRights.ReadWrite);
-            _view = _mmf.CreateViewAccessor(0, 128, MemoryMappedFileAccess.ReadWrite);
+            l.Mmf = MemoryMappedFile.OpenExisting($"Local\\UpscalerHostStats_{l.Pid}", MemoryMappedFileRights.ReadWrite);
+            l.View = l.Mmf.CreateViewAccessor(0, 128, MemoryMappedFileAccess.ReadWrite);
             return true;
         }
         catch { return false; }
     }
 
-    public void Poll()
+    /// <summary>Atualiza os blocos e escolhe o processo ativo (o que mais chamou Present).</summary>
+    private Link? PickActive()
     {
-        if (!TryConnect()) return;
-        ulong presented = _view!.ReadUInt64(0), skipped = _view.ReadUInt64(8), forced = _view.ReadUInt64(16), total = _view.ReadUInt64(24);
-        HookFailed = total == ulong.MaxValue;
-        Forced = forced;
-
-        long now = Environment.TickCount64;
-        if (_lastTick != 0 && now > _lastTick)
+        Link? best = null;
+        lock (_links)
         {
-            double s = (now - _lastTick) / 1000.0;
-            RealFps = (presented - _lastPresented) / s;
-            SkippedFps = (skipped - _lastSkipped) / s;
+            foreach (var l in _links)
+            {
+                if (!TryConnect(l)) continue;
+                ulong total = l.View!.ReadUInt64(24);
+                l.Failed = total == ulong.MaxValue;
+                l.Total = l.Failed ? 0 : total;
+                if (!l.Failed && l.Total > 0 && (best == null || l.Total > best.Total)) best = l;
+            }
         }
-        _lastPresented = presented; _lastSkipped = skipped; _lastTick = now;
+        if (best != _active)
+        {
+            _active = best;
+            if (best != null) Log.Info($"Processo ativo do hook: PID {best.Pid} (é o que chama Present).");
+        }
+        return _active;
     }
 
-    /// <summary>Lê o estado do modo direto (geração lida antes e depois para evitar leitura no meio de uma troca).</summary>
+    public void Poll()
+    {
+        var a = PickActive();
+        long now = Environment.TickCount64;
+        if (a == null) { RealFps = SkippedFps = 0; Forced = 0; _lastTick = now; return; }
+
+        ulong presented = a.View!.ReadUInt64(0), skipped = a.View.ReadUInt64(8);
+        Forced = a.View.ReadUInt64(16);
+        if (_lastTick != 0 && now > _lastTick)
+        {
+            double sec = (now - _lastTick) / 1000.0;
+            RealFps = presented >= a.LastPresented ? (presented - a.LastPresented) / sec : 0;
+            SkippedFps = skipped >= a.LastSkipped ? (skipped - a.LastSkipped) / sec : 0;
+        }
+        a.LastPresented = presented; a.LastSkipped = skipped; _lastTick = now;
+    }
+
+    /// <summary>Lê o estado do modo direto do processo ativo (geração lida antes e depois para evitar leitura no meio de uma troca).</summary>
     public DirectInfo? ReadDirect()
     {
-        if (!TryConnect()) return null;
+        var a = _active ?? PickActive();
+        if (a?.View == null) return null;
         for (int attempt = 0; attempt < 3; attempt++)
         {
-            uint gen1 = _view!.ReadUInt32(36);
+            uint gen1 = a.View.ReadUInt32(36);
             var d = new DirectInfo(
-                _view.ReadUInt32(32), gen1, _view.ReadUInt64(40), _view.ReadUInt32(48), _view.ReadUInt32(52),
-                _view.ReadUInt32(56), _view.ReadUInt32(60), _view.ReadUInt32(64), _view.ReadUInt32(68),
-                _view.ReadUInt64(72), _view.ReadUInt64(80));
-            if (_view.ReadUInt32(36) == gen1) return d;
+                a.View.ReadUInt32(32), gen1, a.View.ReadUInt64(40), a.View.ReadUInt32(48), a.View.ReadUInt32(52),
+                a.View.ReadUInt32(56), a.View.ReadUInt32(60), a.View.ReadUInt32(64), a.View.ReadUInt32(68),
+                a.View.ReadUInt64(72), a.View.ReadUInt64(80));
+            if (a.View.ReadUInt32(36) == gen1) return d;
         }
         return null;
     }
 
-    /// <summary>Confirma (1) ou recusa (2) a textura compartilhada da geração <paramref name="gen"/>.</summary>
+    /// <summary>Confirma (1) ou recusa (2) a textura compartilhada da geração <paramref name="gen"/> (no processo ativo).</summary>
     public void SetAck(uint gen, uint ack)
     {
-        if (!TryConnect()) return;
-        _view!.Write(68, gen);
+        var a = _active;
+        if (a?.View == null) return;
+        a.View.Write(68, gen);
         System.Threading.Thread.MemoryBarrier();
-        _view.Write(64, ack);
+        a.View.Write(64, ack);
     }
 
-    public void Dispose() { _view?.Dispose(); _mmf?.Dispose(); }
+    public void Dispose()
+    {
+        lock (_links) { foreach (var l in _links) { l.View?.Dispose(); l.Mmf?.Dispose(); } }
+    }
+}
+
+/// <summary>
+/// Injeta a UpscalerHook.dll no processo principal do app e nos processos dele que usam o DXGI
+/// (em apps Chromium/NW.js/Electron quem chama Present é o processo de GPU, não o principal).
+/// </summary>
+internal sealed class HookManager
+{
+    private readonly TargetApp _app;
+    private readonly HookStats _stats;
+    private readonly Options _opt;
+    private readonly HashSet<int> _done = new();
+    private readonly Dictionary<int, long> _noDxgiUntil = new();
+
+    public HookManager(Options opt, TargetApp app, HookStats stats) { _opt = opt; _app = app; _stats = stats; }
+
+    public void Scan()
+    {
+        if (!_opt.WantsHook) return;
+        long now = Environment.TickCount64;
+        foreach (int pid in _app.FamilyPids())
+        {
+            if (_done.Contains(pid)) continue;
+            bool main = pid == _app.Process.Id;
+            if (!main)
+            {
+                if (_noDxgiUntil.TryGetValue(pid, out long until) && now < until) continue;
+                if (!Injector.HasModule(pid, "dxgi.dll")) { _noDxgiUntil[pid] = now + 3000; continue; }
+            }
+            _done.Add(pid);
+            string? why = Injector.Inject(pid);
+            string name = "?"; try { using var p = System.Diagnostics.Process.GetProcessById(pid); name = p.ProcessName; } catch { }
+            if (why == null)
+            {
+                _stats.AddPid(pid);
+                string msg = $"Hook injetado em {name} (PID {pid}{(main ? ", processo principal" : "")}): limite {(_opt.FpsLimit > 0 ? _opt.FpsLimit + " fps" : "off")}, " +
+                             $"frameskip {_opt.FrameSkip}, framelock {(_opt.FrameLock > 0 ? _opt.FrameLock + " fps" : "off")}, modo direto {(_opt.WantsDirect ? "pedido" : "off")}.";
+                Console.WriteLine(msg); Log.Info(msg);
+            }
+            else Log.Warn($"Hook NÃO instalado em {name} (PID {pid}) — {why}");
+        }
+    }
 }
