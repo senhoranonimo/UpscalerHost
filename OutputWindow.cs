@@ -92,7 +92,7 @@ internal sealed class OutputWindow : Form
             if (cw >= 160 && ch >= 90)
             {
                 // O app não aceitou o tamanho pedido: captura a área cliente inteira, do jeito que ficou, em vez de cortar.
-                Log.Warn($"O app não aceitou {_opt.SrcW}x{_opt.SrcH}; usando a área cliente real {cw}x{ch} como origem " +
+                Log.Info($"O app tem {_opt.SrcW}x{_opt.SrcH} pedido, mas a área cliente real é {cw}x{ch}; usando a área cliente real {cw}x{ch} como origem " +
                          "(a imagem será ajustada a essa proporção, sem cortar).");
                 _opt.SrcW = cw; _opt.SrcH = ch;
             }
@@ -260,8 +260,8 @@ internal sealed class OutputWindow : Form
         // Coordenadas da janela -> coordenadas do app, descontando as barras pretas (letterbox)
         var rd = _renderer;
         if (rd == null) return;
-        int ax = Math.Clamp((x - rd.OutX) * _opt.SrcW / Math.Max(1, rd.OutW), 0, _opt.SrcW - 1);
-        int ay = Math.Clamp((y - rd.OutY) * _opt.SrcH / Math.Max(1, rd.OutH), 0, _opt.SrcH - 1);
+        int ax = Math.Clamp((x - rd.OutX) * rd.SrcW / Math.Max(1, rd.OutW), 0, rd.SrcW - 1);
+        int ay = Math.Clamp((y - rd.OutY) * rd.SrcH / Math.Max(1, rd.OutH), 0, rd.SrcH - 1);
 
         IntPtr lp = wheel
             ? (IntPtr)(((_appOriginY + ay) << 16) | ((_appOriginX + ax) & 0xFFFF))

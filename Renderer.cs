@@ -23,8 +23,8 @@ internal sealed unsafe class Renderer : IDisposable
     private readonly HookStats _hook;
     private int _srcW, _srcH;
     private readonly int _winW, _winH;       // tamanho real (físico) da janela de saída = da swapchain
-    private readonly int _dstW, _dstH;       // retângulo da imagem dentro da janela (mantém a proporção)
-    private readonly int _ox, _oy;           // posição desse retângulo na janela (barras pretas)
+    private int _dstW, _dstH;       // retângulo da imagem dentro da janela (mantém a proporção)
+    private int _ox, _oy;           // posição desse retângulo na janela (barras pretas)
     private Format _srcFormat = Format.B8G8R8A8_UNorm;
 
     private ID3D11Device _dev = null!;
@@ -73,6 +73,8 @@ internal sealed unsafe class Renderer : IDisposable
     // Posição da área do app na tela (coordenadas de tela) — só usada na fonte Desktop
     public int CaptureX, CaptureY;
 
+    public int SrcW => _srcW;
+    public int SrcH => _srcH;
     public int OutX => _ox;
     public int OutY => _oy;
     public int OutW => _dstW;
@@ -91,7 +93,7 @@ internal sealed unsafe class Renderer : IDisposable
         (_dstW, _dstH, _ox, _oy) = OutputRect.Fit(winW, winH, opt.SrcW, opt.SrcH);
         _split = new AdaptiveSplit(opt.Bicubic, opt.CpuAssist, opt.GpuBudgetMs, _dstH);
         _cpuScaler = new CpuBilinear(_srcW, _srcH, _dstW, _dstH);
-        _cpuBuf = (uint*)NativeMemory.AlignedAlloc((nuint)((long)_dstW * _split.MaxRows * 4), 64);
+        _cpuBuf = (uint*)NativeMemory.AlignedAlloc((nuint)((long)_winW * Math.Max(_winH, _split.MaxRows) * 4), 64);
     }
 
     public void Initialize(IntPtr hwnd)
@@ -167,7 +169,14 @@ internal sealed unsafe class Renderer : IDisposable
         _cpuSrv?.Dispose(); _cpuTex?.Dispose();
         for (int i = 0; i < 2; i++) { _staging[i]?.Dispose(); _staging[i] = null; }
 
+        bool sizeChanged = w != _srcW || h != _srcH;
         _srcW = w; _srcH = h; _srcFormat = fmt;
+        if (sizeChanged)
+        {
+            // O app mudou de tamanho (sem --resize ele faz isso sozinho): refaz o retângulo da imagem mantendo a proporção.
+            (_dstW, _dstH, _ox, _oy) = OutputRect.Fit(_winW, _winH, _srcW, _srcH);
+            Log.Info($"Imagem ajustada à janela: origem {_srcW}x{_srcH} -> {_dstW}x{_dstH} em ({_ox},{_oy}).");
+        }
         _cpuScaler = new CpuBilinear(_srcW, _srcH, _dstW, _dstH);
         _stagingPrimed = false;
 
@@ -234,7 +243,7 @@ internal sealed unsafe class Renderer : IDisposable
         if (!gotNew && !refreshDue) { _pIdle++; return false; }
         if (gotNew) _pNew++;
 
-        int cpuRows = _split.CpuRows;
+        int cpuRows = Math.Min(_split.CpuRows, Math.Max(0, _dstH - 1));
         _lastCpuMs = 0;
         if (cpuRows > 0 && gotNew) DoCpuStrip(cpuRows);
         DrawScene(cpuRows);
@@ -474,6 +483,7 @@ internal sealed unsafe class Renderer : IDisposable
         var map = _ctx.Map(_staging[prev]!, 0, MapMode.Read);
         try
         {
+            rows = Math.Min(rows, _dstH);
             int rowStart = _dstH - rows;
             _cpuScaler.ScaleRows((byte*)map.DataPointer, (int)map.RowPitch, _cpuBuf, rowStart, _dstH);
         }
