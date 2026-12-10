@@ -23,7 +23,7 @@ numa janela no canto da tela. Reserva um núcleo físico inteiro para si e tira 
 | `--no-vsync` | desliga V-Sync |
 | `--keep-app` | não encerra o app ao sair |
 | `--fps-limit <n>` | limita a saída a n quadros reais/s. Por padrão o app **não espera**: os `Present` acima do limite voltam com sucesso sem apresentar (quadro falso) e o app roda solto |
-| `--frame-test <s>` | **frame teste**: a cada `s` segundos (ex.: 30) libera o app por 2 s, mede quantos quadros reais o ambiente entrega (descontando os que o host perdeu) e calibra limite e framelock para essa capacidade, entre 5 fps e o `--fps-limit` (que é o teto mestre). Quadros acima disso são negados (falsos). O log do hook mostra `frame teste: capacidade ...` |
+| `--frame-test <s>` | **frame teste**: a cada `s` segundos (ex.: 30) libera o app por 3 s, mede (mediana de janelas de 0,5 s, então uma travada pontual não derruba a medida; se a calibração cair mais de 30%, repete o teste em 5 s) quantos quadros reais o ambiente entrega (descontando os que o host perdeu) e calibra limite e framelock para essa capacidade, entre 5 fps e o `--fps-limit` (que é o teto mestre). Quadros acima disso são negados (falsos). O log do hook mostra `frame teste: capacidade ...` |
 | `--limit-wait` | o limite segura o app no `Present` (comportamento antigo) |
 | `--resize` | força a janela do app em `--src` (desligado por padrão; sem ele o app mantém o tamanho dele) |
 | `--frameskip <n>` | pula n quadros entre cada quadro desenhado; ao app é devolvido sucesso mesmo quando o quadro foi pulado |

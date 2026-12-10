@@ -24,13 +24,15 @@ struct Pacer {
     // Frame teste: a cada testIntervalSec mede por testDurSec quantos quadros reais o ambiente consegue entregar
     // (limitador/frameskip desligados) e calibra limite e framelock para essa capacidade, nunca acima do mestre.
     double  testIntervalSec = 0;      // 0 = desligado
-    double  testDurSec      = 2.0;
+    double  testDurSec      = 3.0;
     double  testFloorFps    = 5.0;    // calibração nunca desce disto (evita travar o app por uma medição ruim)
     double  masterFps       = 0;      // limite mestre (--fps-limit); 0 = sem teto
     double  baseLock        = 0;      // framelock pedido pelo usuário
     bool    testing = false, testStarted = false, calibratedNow = false;
     int64_t testStart = 0, nextTest = 0;
     uint64_t testCount = 0, testLost = 0;
+    uint32_t bucket[16] = {0};          // quadros por meio segundo durante o teste (a mediana ignora travadas pontuais)
+    bool    retestSoon = false;
     double  lastCapacity = 0, calibrated = 0;
 
     // Contadores
@@ -47,10 +49,12 @@ struct Pacer {
         masterFps = limitFps; baseLock = minFps;
     }
 
-    void EnableFrameTest(double intervalSec, double durSec = 2.0) {
+    void EnableFrameTest(double intervalSec, double durSec = 3.0) {
         testIntervalSec = intervalSec < 0 ? 0 : intervalSec;
-        testDurSec = durSec > 0 ? durSec : 2.0;
+        testDurSec = durSec > 0 ? (durSec > 8 ? 8 : durSec) : 3.0;
     }
+
+    void ClearBuckets() { for (int i = 0; i < 16; i++) bucket[i] = 0; }
 
     // O host não conseguiu consumir um quadro entregue durante o teste: conta contra a capacidade.
     void NoteLost() { if (testing) testLost++; }
@@ -59,21 +63,29 @@ struct Pacer {
     bool TickTest(int64_t now) {
         calibratedNow = false;
         if (testIntervalSec <= 0) return false;
-        if (!testStarted) { testStarted = true; testing = true; testStart = now; testCount = testLost = 0; }
-        else if (!testing && now >= nextTest) { testing = true; testStart = now; testCount = testLost = 0; }
+        if (!testStarted) { testStarted = true; testing = true; testStart = now; testCount = testLost = 0; ClearBuckets(); }
+        else if (!testing && now >= nextTest) { testing = true; testStart = now; testCount = testLost = 0; ClearBuckets(); }
         if (testing && (double)(now - testStart) >= testDurSec * (double)freq) {
-            double secs = (double)(now - testStart) / (double)freq;
-            double ok = testCount > testLost ? (double)(testCount - testLost) : 0.0;
-            lastCapacity = ok / secs;
+            // Capacidade = mediana das taxas por meio segundo (uma travada/carregamento no meio do teste não derruba a medida),
+            // descontando a fração de quadros que o host não conseguiu consumir.
+            int nb = (int)(testDurSec * 2.0 + 0.5); if (nb < 1) nb = 1; if (nb > 16) nb = 16;
+            uint32_t tmp[16]; for (int i = 0; i < nb; i++) tmp[i] = bucket[i];
+            for (int i = 1; i < nb; i++) { uint32_t v = tmp[i]; int j = i - 1; while (j >= 0 && tmp[j] > v) { tmp[j + 1] = tmp[j]; j--; } tmp[j + 1] = v; }
+            double med = (nb % 2) ? (double)tmp[nb / 2] : ((double)tmp[nb / 2 - 1] + (double)tmp[nb / 2]) / 2.0;
+            double okFrac = testCount > 0 ? (testCount > testLost ? (double)(testCount - testLost) / (double)testCount : 0.0) : 0.0;
+            lastCapacity = med * 2.0 * okFrac;
             double c = lastCapacity;
             if (masterFps > 0 && c > masterFps) c = masterFps;
             if (c < testFloorFps) c = testFloorFps;
             if (masterFps > 0 && c > masterFps) c = masterFps;
+            // Queda brusca: provavelmente uma cena pesada ou carregamento passageiro. Repete o teste logo em vez de esperar o intervalo todo.
+            bool drop = calibrated > 0 && c < calibrated * 0.7;
+            retestSoon = drop && !retestSoon;
             calibrated = c;
             limitFps = c;
             minFps = c;            // framelock calibrado: o piso real é a capacidade medida
             testing = false;
-            nextTest = now + (int64_t)(testIntervalSec * (double)freq);
+            nextTest = now + (int64_t)((retestSoon ? 5.0 : testIntervalSec) * (double)freq);
             nextReal = 0; nextDeadline = 0;
             calibratedNow = true;
         }
@@ -106,7 +118,12 @@ struct Pacer {
         lastCall = now;
 
         TickTest(now);
-        if (testing) { testCount++; Real(now); presented++; return Decision::Present; }
+        if (testing) {
+            testCount++;
+            int bi = (int)((now - testStart) * 2 / freq); if (bi < 0) bi = 0; if (bi > 15) bi = 15;
+            bucket[bi]++;
+            Real(now); presented++; return Decision::Present;
+        }
 
 
         bool limiterOk = blockLimit || limitFps <= 0 || nextReal == 0 || now >= nextReal;

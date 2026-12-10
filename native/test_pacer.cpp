@@ -120,6 +120,28 @@ int main() {
         for (int64_t now = 1000; now < 2100000; now += 10000) { p.Decide(now); if ((now / 10000) % 2) p.NoteLost(); }
         CHECK(p.calibrated >= 40 && p.calibrated <= 60, "NoteLost reduz a capacidade medida");
     }
+    { // travada no meio do teste (1 s parado) nao derruba a calibracao: mediana
+        Pacer p; p.Configure(60, 0, 0, 1000000, false); p.EnableFrameTest(30);
+        int64_t now = 1000;
+        while (now < 3300000) {
+            if (now > 1000000 && now < 2000000) { now += 100000; p.Decide(now); }   // travada: 10/s por 1 s
+            else { now += 40000; p.Decide(now); }                                    // 25/s
+        }
+        CHECK(p.calibrated >= 20 && p.calibrated <= 27, "travada pontual no teste nao derruba a capacidade");
+    }
+    { // queda brusca agenda novo teste em ~5 s
+        Pacer p; p.Configure(60, 0, 0, 1000000, false); p.EnableFrameTest(30);
+        int64_t now = 1000;
+        while (now < 3500000) { now += 40000; p.Decide(now); }              // calibra em ~25
+        double c1 = p.calibrated;
+        while (now < 36000000) { now += 40000; p.Decide(now); if (p.testing) break; }
+        (void)c1;
+        // segundo teste com app lento (5 fps)
+        int64_t t = now;
+        while (p.testing && t < now + 4000000) { t += 200000; p.Decide(t); }
+        CHECK(p.calibrated < c1 * 0.7, "teste com app lento calibra baixo");
+        CHECK(p.retestSoon && p.nextTest - t <= 5100000, "queda brusca agenda reteste em ~5 s");
+    }
     printf(fails ? "FALHAS: %d\n" : "TUDO OK\n", fails);
     return fails;
 }
