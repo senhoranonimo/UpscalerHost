@@ -33,6 +33,23 @@ struct Pacer {
     uint64_t testCount = 0, testLost = 0;
     uint32_t bucket[16] = {0};          // quadros por meio segundo durante o teste (a mediana ignora travadas pontuais)
     bool    retestSoon = false;
+
+    // Roll-up: modo rápido temporário (limite 30, frameskip 29, framelock 1): ~1 quadro real por segundo.
+    bool    rolled = false;
+    double  svLimit = 0, svLock = 0; int svSkip = 0; bool svBlock = true;
+    void SetRollUp(bool on, int64_t now) {
+        if (on == rolled) return;
+        rolled = on;
+        if (on) {
+            svLimit = limitFps; svLock = minFps; svSkip = skipN; svBlock = blockLimit;
+            testing = false;
+            limitFps = 30; skipN = 29; minFps = 1; blockLimit = false; nextReal = 0;
+        } else {
+            limitFps = svLimit; minFps = svLock; skipN = svSkip; blockLimit = svBlock;
+            nextReal = 0; nextDeadline = 0;
+            if (testIntervalSec > 0) { testing = false; nextTest = now; }   // recalibra logo ao voltar
+        }
+    }
     double  lastCapacity = 0, calibrated = 0;
 
     // Contadores
@@ -62,7 +79,7 @@ struct Pacer {
     // Chamar a cada Decide, antes de decidir. Devolve true se acabou de terminar uma calibração.
     bool TickTest(int64_t now) {
         calibratedNow = false;
-        if (testIntervalSec <= 0) return false;
+        if (testIntervalSec <= 0 || rolled) return false;
         if (!testStarted) { testStarted = true; testing = true; testStart = now; testCount = testLost = 0; ClearBuckets(); }
         else if (!testing && now >= nextTest) { testing = true; testStart = now; testCount = testLost = 0; ClearBuckets(); }
         if (testing && (double)(now - testStart) >= testDurSec * (double)freq) {

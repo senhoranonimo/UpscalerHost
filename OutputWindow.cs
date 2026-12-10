@@ -18,7 +18,8 @@ internal sealed class OutputWindow : Form
     private Thread? _loop;
     private volatile bool _running;
     private int _appOriginX, _appOriginY;
-    private const int HotkeyId = 1;
+    private const int HotkeyId = 1, RollUpHotkeyId = 2;
+    private bool _rollUp;
 
     private readonly HookStats _stats;
     private readonly HookManager _hooks;
@@ -57,6 +58,7 @@ internal sealed class OutputWindow : Form
             throw new InvalidOperationException("Esta função exige Windows 10 versão 2004 ou mais nova.");
 
         RegisterHotKey(Handle, HotkeyId, MOD_CONTROL | MOD_ALT, (uint)Keys.Q);
+        if (_opt.WantsHook) RegisterHotKey(Handle, RollUpHotkeyId, MOD_CONTROL | MOD_ALT, (uint)Keys.R);
 
         // Posiciona a janela de saída em pixels físicos (sem passar pela escala de DPI do WinForms)
         var scr = Screen.PrimaryScreen!.Bounds;
@@ -129,6 +131,24 @@ internal sealed class OutputWindow : Form
         return total;
     }
 
+    /// <summary>Leitura de disco do app desde a última chamada (bytes e operações, soma da família).</summary>
+    private (double Bytes, double Ops) FamilyIoDelta(Dictionary<int, (ulong B, ulong O)> last)
+    {
+        double bytes = 0, ops = 0;
+        foreach (int pid in _app.FamilyPids())
+        {
+            try
+            {
+                using var p = Process.GetProcessById(pid);
+                if (!GetProcessIoCounters(p.Handle, out var io)) continue;
+                if (last.TryGetValue(pid, out var prev)) { bytes += io.ReadTransferCount - prev.B; ops += io.ReadOperationCount - prev.O; }
+                last[pid] = (io.ReadTransferCount, io.ReadOperationCount);
+            }
+            catch { }
+        }
+        return (Math.Max(0, bytes), Math.Max(0, ops));
+    }
+
     private void RenderLoop()
     {
         var sw = Stopwatch.StartNew();
@@ -139,6 +159,8 @@ internal sealed class OutputWindow : Form
         TimeSpan lastHostCpu = self.TotalProcessorTime;
         var famCpu = new Dictionary<int, TimeSpan>();   // CPU acumulada por processo do app (soma da família)
         FamilyCpuDelta(famCpu);                          // só registra os valores iniciais
+        var famIo = new Dictionary<int, (ulong B, ulong O)>();
+        FamilyIoDelta(famIo);
         long lastWallMs = 0;
         ulong lastDelivered = 0, lastDropped = 0;
         Log.Info("Laço de renderização iniciado.");
@@ -173,6 +195,7 @@ internal sealed class OutputWindow : Form
                     TimeSpan hostCpu = self.TotalProcessorTime;
                     double hostPct = (hostCpu - lastHostCpu).TotalSeconds / secs * 100.0;
                     double appPct = FamilyCpuDelta(famCpu) / secs * 100.0;
+                    var (ioB, ioO) = FamilyIoDelta(famIo);
                     lastHostCpu = hostCpu; lastWallMs = t;
 
                     // Procura processos novos do app que precisem do hook (fora da thread de render: injetar pode demorar)
@@ -196,7 +219,7 @@ internal sealed class OutputWindow : Form
                                    $" | entregues ao host {dDel:0.0}/s, descartados {dDrp:0.0}/s | hook em: {_stats.LinkSummary}";
                         lastDelivered = del; lastDropped = drp;
                     }
-                    Log.Info($"{_renderer.DrainPerf(secs)} | CPU host {hostPct:0}% app(todos os processos) {appPct:0}% (100% = 1 núcleo){hookLine}");
+                    Log.Info($"{_renderer.DrainPerf(secs)} | CPU host {hostPct:0}% app(todos os processos) {appPct:0}% (100% = 1 núcleo) | disco(leitura do app) {ioB / secs / 1048576.0:0.0} MB/s {ioO / secs:0} ops/s{hookLine}");
                     string hook = !_opt.WantsHook ? ""
                         : _stats.HookFailed ? " | hook: FALHOU"
                         : !_stats.Connected ? " | hook: aguardando"
@@ -221,6 +244,11 @@ internal sealed class OutputWindow : Form
                 return;
             case WM_HOTKEY when m.WParam.ToInt32() == HotkeyId:
                 Close();
+                return;
+            case WM_HOTKEY when m.WParam.ToInt32() == RollUpHotkeyId:
+                _rollUp = !_rollUp;
+                _stats.SetRollUp(_rollUp);
+                Log.Info(_rollUp ? "ROLL-UP LIGADO (Ctrl+Alt+R): limite 30, frameskip 29, framelock 1 (~1 quadro real por segundo)." : "Roll-up desligado: configuração normal restaurada.");
                 return;
             case WM_MOUSEACTIVATE:
                 m.Result = (IntPtr)MA_NOACTIVATE;
@@ -274,6 +302,7 @@ internal sealed class OutputWindow : Form
         _running = false;
         _loop?.Join(500);
         UnregisterHotKey(Handle, HotkeyId);
+        UnregisterHotKey(Handle, RollUpHotkeyId);
         _renderer?.Dispose();
         base.OnFormClosing(e);
     }

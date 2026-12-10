@@ -41,11 +41,12 @@ struct Shared {
     volatile uint64_t frames;      // 72  quadros entregues ao host
     volatile uint64_t dropped;     // 80  quadros descartados (host ainda não tinha consumido o anterior)
     volatile uint32_t wantDirect;  // 88  host: 1 = quer o modo direto
-    uint32_t pad[9];
+    volatile uint32_t rollUp;      // 92  host: 1 = roll-up ligado (modo rápido temporário)
+    uint32_t pad[8];
 };
 static_assert(sizeof(Shared) == 128, "Shared deve ter 128 bytes");
 static_assert(offsetof(Shared, status) == 32 && offsetof(Shared, handle) == 40 && offsetof(Shared, ack) == 64 &&
-              offsetof(Shared, frames) == 72 && offsetof(Shared, wantDirect) == 88, "layout do bloco compartilhado");
+              offsetof(Shared, frames) == 72 && offsetof(Shared, wantDirect) == 88 && offsetof(Shared, rollUp) == 92, "layout do bloco compartilhado");
 
 using PresentFn  = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
@@ -107,6 +108,10 @@ void WaitTicks(int64_t ticks) {
 bool ShouldPresent() {
     EnterCriticalSection(&g_lock);
     int64_t now = NowTicks();
+    if (g_stats) {
+        bool ru = g_stats->rollUp != 0;
+        if (ru != g_pacer.rolled) { g_pacer.SetRollUp(ru, now); HookLog("roll-up %s", ru ? "LIGADO: limite 30, frameskip 29, framelock 1" : "desligado: configuracao restaurada"); }
+    }
     int64_t w = g_pacer.WaitTicks(now);
     LeaveCriticalSection(&g_lock);
 

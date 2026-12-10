@@ -200,6 +200,12 @@ internal sealed class HookStats : IDisposable
         a.View.Write(64, ack);
     }
 
+    /// <summary>Liga/desliga o roll-up em todos os processos com hook.</summary>
+    public void SetRollUp(bool on)
+    {
+        lock (_links) { foreach (var l in _links) { try { l.View?.Write(92, on ? 1u : 0u); } catch { } } }
+    }
+
     public void Dispose()
     {
         lock (_links) { foreach (var l in _links) { l.View?.Dispose(); l.Mmf?.Dispose(); } }

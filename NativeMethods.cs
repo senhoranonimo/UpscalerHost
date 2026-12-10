@@ -29,6 +29,9 @@ internal static class NativeMethods
     public const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011; // Windows 10 2004+
 
     public const int WM_HOTKEY = 0x0312;
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IO_COUNTERS { public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount; }
+    [DllImport("kernel32.dll")] public static extern bool GetProcessIoCounters(IntPtr hProcess, out IO_COUNTERS counters);
     public const int WM_MOUSEACTIVATE = 0x0021;
     public const int MA_NOACTIVATE = 3;
     public const int WS_EX_NOACTIVATE = 0x08000000;

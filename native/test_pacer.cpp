@@ -142,6 +142,15 @@ int main() {
         CHECK(p.calibrated < c1 * 0.7, "teste com app lento calibra baixo");
         CHECK(p.retestSoon && p.nextTest - t <= 5100000, "queda brusca agenda reteste em ~5 s");
     }
+    { // roll-up: ~1 quadro real por segundo com o app solto, e volta ao normal depois
+        Pacer p; p.Configure(60, 1, 24, 1000000, false);
+        int64_t now = 1000, real = 0;
+        p.SetRollUp(true, now);
+        for (; now < 5000000; now += 20000) if (p.Decide(now) != Decision::Skip) real++;   // app a 50/s por 5 s
+        CHECK(real >= 4 && real <= 8, "roll-up deixa ~1 quadro real por segundo");
+        p.SetRollUp(false, now);
+        CHECK(p.limitFps == 60 && p.skipN == 1 && p.minFps == 24 && !p.blockLimit, "roll-up restaura a configuracao");
+    }
     printf(fails ? "FALHAS: %d\n" : "TUDO OK\n", fails);
     return fails;
 }

@@ -78,6 +78,15 @@ Para um app que fica lento quando tenta desenhar tudo (testado com um jogo NW.js
 - O app não espera no `Present` (quadros falsos). O custo de desenhar dentro do app continua dele: o ganho está na apresentação e na fluidez, não no fps interno.
 - Opcional: `--frame-test 30` calibra o piso sozinho pela capacidade medida.
 
+## Roll-up (modo rápido temporário)
+
+**Ctrl+Alt+R** liga/desliga o roll-up enquanto o host roda: limite 30, frameskip 29 e framelock 1, ou seja, ~1 quadro real por segundo e o app roda solto (sem esperar). Ao desligar, a configuração anterior volta e o frame teste recalibra na hora.
+O hook não impede o app de desenhar internamente; ele só deixa de apresentar/copiar os quadros pulados.
+
+## Diagnóstico de disco
+
+A linha de log por segundo mostra `disco(leitura do app) X MB/s Y ops/s` (soma dos processos do app). Serve para saber se a lentidão vem de leitura de disco antes de pensar em cache em RAM.
+
 ## Apps Chromium (NW.js, Electron) e vários processos
 
 - O Chromium renderiza em um **processo filho de GPU**, e é ele quem chama `Present`. O host injeta a DLL no processo principal
