@@ -65,6 +65,19 @@ apresenta a janela do app**; o host lê essa textura e desenha só uma vez. A De
 - Como o app deixa de ser freado pelo vsync, sem `--fps-limit` o host impõe 60 fps ao app (senão ele rodaria solto).
 - O host só redesenha/apresenta quando chega quadro novo (ou a cada 250 ms por segurança).
 
+## Receita para jogos pesados (objetivo: fluidez, não fps)
+
+Para um app que fica lento quando tenta desenhar tudo (testado com um jogo NW.js em Intel HD Graphics, ~13 fps):
+
+```powershell
+.\UpscalerHost --fps-limit 30 --frameskip 8 --framelock 6 -- C:\caminho\Game.exe
+```
+
+- `--frameskip 8` é só o teto de quadros pulados; quem decide o ritmo real é o `--framelock`.
+- `--framelock 6`: nunca passa mais de ~167 ms sem um quadro real. Baixe (ex.: 4) para pular mais, suba para pular menos.
+- O app não espera no `Present` (quadros falsos). O custo de desenhar dentro do app continua dele: o ganho está na apresentação e na fluidez, não no fps interno.
+- Opcional: `--frame-test 30` calibra o piso sozinho pela capacidade medida.
+
 ## Apps Chromium (NW.js, Electron) e vários processos
 
 - O Chromium renderiza em um **processo filho de GPU**, e é ele quem chama `Present`. O host injeta a DLL no processo principal
